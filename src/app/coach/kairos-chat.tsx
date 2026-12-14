@@ -5,9 +5,13 @@ import {
   askKairos,
   confirmKairosRosterImport,
   confirmKairosScheduleImport,
+  confirmKairosGameCreate,
+  confirmKairosGameModeSwitch,
   type KairosMessage,
   type PendingRosterPlayer,
   type PendingScheduleGame,
+  type PendingGameCreate,
+  type PendingGameModeSwitch,
 } from "./kairos-actions";
 import { useSpeechRecognition } from "@/lib/kairos/use-speech-recognition";
 
@@ -55,6 +59,10 @@ export function KairosChat({ teamId, variant = "dashboard" }: { teamId: string; 
   const [error, setError] = useState<string | null>(null);
   const [pendingRoster, setPendingRoster] = useState<PendingRosterPlayer[] | null>(null);
   const [pendingSchedule, setPendingSchedule] = useState<{ seasonName: string; seasonYear: number; games: PendingScheduleGame[] } | null>(null);
+  // Hardening batch: same propose-then-confirm pattern as pendingRoster/
+  // pendingSchedule above, for the two tools that used to write directly.
+  const [pendingGameCreate, setPendingGameCreate] = useState<PendingGameCreate | null>(null);
+  const [pendingGameModeSwitch, setPendingGameModeSwitch] = useState<PendingGameModeSwitch | null>(null);
   const [importDone, setImportDone] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -64,7 +72,7 @@ export function KairosChat({ teamId, variant = "dashboard" }: { teamId: string; 
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
-  }, [messages, pendingRoster, pendingSchedule]);
+  }, [messages, pendingRoster, pendingSchedule, pendingGameCreate, pendingGameModeSwitch]);
 
   const { supported: voiceSupported, listening, start: startListening, stop: stopListening } = useSpeechRecognition((transcript) => {
     setInput((prev) => (prev ? `${prev} ${transcript}` : transcript));
@@ -77,6 +85,8 @@ export function KairosChat({ teamId, variant = "dashboard" }: { teamId: string; 
     setError(null);
     setPendingRoster(null);
     setPendingSchedule(null);
+    setPendingGameCreate(null);
+    setPendingGameModeSwitch(null);
     setImportDone(null);
     const historyForRequest = messages;
     const withUser = [...messages, { role: "user" as const, content: trimmed }];
@@ -89,6 +99,8 @@ export function KairosChat({ teamId, variant = "dashboard" }: { teamId: string; 
       saveMessages(teamId, updated);
       if (res.pendingRosterImport) setPendingRoster(res.pendingRosterImport);
       if (res.pendingScheduleImport) setPendingSchedule(res.pendingScheduleImport);
+      if (res.pendingGameCreate) setPendingGameCreate(res.pendingGameCreate);
+      if (res.pendingGameModeSwitch) setPendingGameModeSwitch(res.pendingGameModeSwitch);
     } catch (err) {
       setError(err instanceof Error ? err.message : "KAIROS couldn't respond -- check your connection and try again.");
     } finally {
@@ -120,6 +132,34 @@ export function KairosChat({ teamId, variant = "dashboard" }: { teamId: string; 
       setPendingSchedule(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to add the schedule -- try again?");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleConfirmGameCreate() {
+    if (!pendingGameCreate) return;
+    setLoading(true);
+    try {
+      await confirmKairosGameCreate(pendingGameCreate);
+      setImportDone(`Created the game vs. ${pendingGameCreate.opponent_name}.`);
+      setPendingGameCreate(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to create the game -- try again?");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleConfirmGameModeSwitch() {
+    if (!pendingGameModeSwitch) return;
+    setLoading(true);
+    try {
+      await confirmKairosGameModeSwitch({ game_id: pendingGameModeSwitch.game_id, new_mode: pendingGameModeSwitch.new_mode });
+      setImportDone(`Switched the game vs. ${pendingGameModeSwitch.opponent_name ?? "that opponent"} to ${pendingGameModeSwitch.new_mode} mode.`);
+      setPendingGameModeSwitch(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to switch the logging mode -- try again?");
     } finally {
       setLoading(false);
     }
@@ -247,6 +287,51 @@ export function KairosChat({ teamId, variant = "dashboard" }: { teamId: string; 
               Add {pendingSchedule.games.length} games
             </button>
             <button type="button" onClick={() => setPendingSchedule(null)} className="text-xs text-[#9FCBAC] hover:text-white">
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      {pendingGameCreate && (
+        <div className="mt-3 rounded-md border border-accent-green/40 bg-[#0D2412] p-3">
+          <p className="text-xs font-semibold uppercase tracking-wide text-accent-green">Create game</p>
+          <p className="mt-2 rounded bg-black/20 px-2 py-1 text-xs text-white">
+            {pendingGameCreate.date} {pendingGameCreate.time !== "TBD" ? `· ${pendingGameCreate.time}` : ""} vs {pendingGameCreate.opponent_name} —{" "}
+            <span className="capitalize text-[#9FCBAC]">{pendingGameCreate.home_away}</span>, <span className="capitalize text-[#9FCBAC]">{pendingGameCreate.game_type}</span>
+          </p>
+          <div className="mt-3 flex gap-2">
+            <button
+              type="button"
+              onClick={handleConfirmGameCreate}
+              disabled={loading}
+              className="rounded-full bg-accent-green px-4 py-1.5 text-xs font-semibold text-background disabled:opacity-50"
+            >
+              Create game
+            </button>
+            <button type="button" onClick={() => setPendingGameCreate(null)} className="text-xs text-[#9FCBAC] hover:text-white">
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      {pendingGameModeSwitch && (
+        <div className="mt-3 rounded-md border border-accent-green/40 bg-[#0D2412] p-3">
+          <p className="text-xs font-semibold uppercase tracking-wide text-accent-green">Switch logging mode</p>
+          <p className="mt-2 rounded bg-black/20 px-2 py-1 text-xs text-white">
+            vs {pendingGameModeSwitch.opponent_name ?? "unknown opponent"}: {pendingGameModeSwitch.current_mode ?? "?"} → {pendingGameModeSwitch.new_mode}
+          </p>
+          <div className="mt-3 flex gap-2">
+            <button
+              type="button"
+              onClick={handleConfirmGameModeSwitch}
+              disabled={loading}
+              className="rounded-full bg-accent-green px-4 py-1.5 text-xs font-semibold text-background disabled:opacity-50"
+            >
+              Switch mode
+            </button>
+            <button type="button" onClick={() => setPendingGameModeSwitch(null)} className="text-xs text-[#9FCBAC] hover:text-white">
               Cancel
             </button>
           </div>
