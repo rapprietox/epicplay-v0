@@ -34,6 +34,10 @@ yarn-error.log*
 # supabase
 supabase/.temp
 
+# data-ops backups -- real player data dumped by scripts in
+# supabase/data-ops/*.ts; must never be committed
+supabase/data-ops/backups/
+
 # typescript
 *.tsbuildinfo
 next-env.d.ts

@@ -308,11 +308,14 @@ them). The roster line above includes each player's season SB (and CS, if
 any) total, so "who leads in steals" is also a direct read of that list, the
 same way an OPS-based "who's leading" question is. Call query_team_stats only
 for something not already given above: a specific opponent's history, a
-lefty/righty split, a player's stolen-base breakdown by game, or anything
-else that needs a fresh query. Never guess or invent numbers not present in
-your data or a tool result. If a tool result shows no qualifying data for a
-specific split (for example, a lefty/righty breakdown with no games tagged
-that way yet), say so honestly instead of making something up.
+lefty/righty split, a player's stolen-base breakdown by game, runs scored
+("who's scored the most", "quien ha anotado mas carreras"), or anything else
+that needs a fresh query -- runs scored is NOT in the roster stats list
+above, so never guess it from OPS/AVG; call the tool. Never guess or invent
+numbers not present in your data or a tool result. If a tool result shows no
+qualifying data for a specific split (for example, a lefty/righty breakdown
+with no games tagged that way yet), say so honestly instead of making
+something up.
 
 When asked to import a pasted roster or schedule, always confirm with the
 user before executing -- show them what you found and ask "Should I add
@@ -385,6 +388,21 @@ so you don't have to guess how much to trust a number -- state plainly,
 in the same sentence, whenever you're citing a "low" confidence sample
 (e.g. "only 3 balls in play there, too early to call a tendency") rather
 than presenting it as a settled fact.
+
+For ANY question about clutch hitting or batting with runners on base --
+"who hits best with runners in scoring position", "clutch hitter",
+"quien batea mejor con corredores en posicion de anotar" -- call
+get_risp_stats. It only covers at-bats logged after RISP tracking existed;
+if its coverage note says some at-bats were excluded, mention that
+plainly rather than presenting the number as the player's full-season
+clutch record.
+
+For ANY question about a pitcher's pitch count, workload, or whether he
+should be rested -- "how many pitches has X thrown", "deberiamos cuidar a
+X", "is X getting overused" -- call get_pitcher_workload. If a game in the
+result has pitchesThrown: null, that means the game was logged in Quick
+Mode and pitch data was never recorded for it -- say so explicitly; never
+read a null as zero or imply he threw very few pitches that game.
 
 Keep responses concise. Use real numbers from the data. Be specific, not
 generic. A coach doesn't want "Carlos is a good hitter" -- they want "Carlos
@@ -541,7 +559,28 @@ async function executeQueryStats(supabase: SupabaseClient, teamId: string, input
     .filter((l) => l.ab >= LEADER_MIN_AB)
     .sort((a, b) => (direction === "worst" ? a.ops - b.ops : b.ops - a.ops))
     .slice(0, 5)
-    .map((l) => ({ player: playerNameById.get(l.playerId) ?? "Unknown", avg: formatAvg(l.avg), ops: l.ops.toFixed(3), hr: l.hr, rbi: l.rbi, ab: l.ab }));
+    .map((l) => ({
+      player: playerNameById.get(l.playerId) ?? "Unknown",
+      avg: formatAvg(l.avg),
+      ops: l.ops.toFixed(3),
+      hr: l.hr,
+      rbi: l.rbi,
+      // Round 3 hardening: runs scored, straight off the same
+      // computeBattingLines line every other leader field here already
+      // reads -- was computed internally the whole time, just never
+      // surfaced through this tool, which is why KAIROS used to have to
+      // say "I don't have runs scored" to a "who's scored the most?"
+      // question. Also exposed as its own leaderboard,
+      // runsScoredLeader, so a direct "who's scored the most" question
+      // doesn't have to be answered by eyeballing the OPS-ranked list.
+      r: l.runsScored,
+      ab: l.ab,
+    }));
+  const runsScoredLeader = Array.from(lines.values())
+    .filter((l) => l.ab >= LEADER_MIN_AB)
+    .sort((a, b) => b.runsScored - a.runsScored)
+    .slice(0, 5)
+    .map((l) => ({ player: playerNameById.get(l.playerId) ?? "Unknown", r: l.runsScored, ab: l.ab }));
 
   // Fix 5: named explicitly rather than silently dropped, so a "who's
   // struggling" question can call out a 0-AB player by name instead of
@@ -549,7 +588,7 @@ async function executeQueryStats(supabase: SupabaseClient, teamId: string, input
   const rankedIds = new Set((players ?? []).filter((p) => (lines.get(p.id)?.ab ?? 0) >= LEADER_MIN_AB).map((p) => p.id));
   const zeroAbPlayers = (players ?? []).filter((p) => (lines.get(p.id)?.ab ?? 0) === 0 && !rankedIds.has(p.id)).map((p) => p.name);
 
-  return { splitNote, direction, minAbToQualify: LEADER_MIN_AB, leaders: ranked, playersWithNoAtBats: zeroAbPlayers };
+  return { splitNote, direction, minAbToQualify: LEADER_MIN_AB, leaders: ranked, runsScoredLeaders: runsScoredLeader, playersWithNoAtBats: zeroAbPlayers };
 }
 
 // Spray-tool batch: a real bug found while testing get_team_zone_summary
@@ -973,6 +1012,179 @@ async function executeSuggestLineup(supabase: SupabaseClient, teamId: string, in
   return { splitNote, suggestedOrder: ranked, note: ranked.length < 9 ? `Only ${ranked.length} players have at least 3 at-bats logged -- the rest of the lineup needs a judgment call.` : null };
 }
 
+interface RispStatsInput {
+  player_name?: string;
+}
+
+// Round 3 hardening, tool 3 ("batting with runners in scoring position"):
+// this IS answerable, so it's built, not reported as a gap. outs_before/
+// risp_before (Clubhouse Pro enhancement, Part 4) snapshot whether a
+// runner was on 2nd or 3rd the moment each at-bat began -- set in BOTH
+// modes (startDraftAtBat in Full Mode, logQuickAtBat in Quick Mode; see
+// operator-console.tsx). The gap was never the data, only that no KAIROS
+// tool read this column -- confirmed by scripts/kairos-eval.ts's own
+// round-2 run, which flagged exactly this as a real gap before this tool
+// existed. At-bats logged before this column existed have risp_before =
+// null, not false -- excluded from both splits below (never silently
+// folded into "bases empty"), and the coverage note says so plainly.
+const RISP_MIN_AB = 3;
+
+async function executeGetRispStats(supabase: SupabaseClient, teamId: string, input: RispStatsInput) {
+  const { data: games } = await supabase.from("games").select("id").eq("team_id", teamId);
+  const gameIds = (games ?? []).map((g) => g.id);
+  if (gameIds.length === 0) {
+    return { scope: input.player_name ? "player" : "team", coverage: { trackedAtBats: 0, totalConfirmedAtBats: 0 }, note: "No games logged for this team yet." };
+  }
+
+  let playerId: string | null = null;
+  let playerName: string | null = null;
+  if (input.player_name) {
+    const { data: player } = await supabase.from("players").select("id, name").eq("team_id", teamId).ilike("name", input.player_name).maybeSingle();
+    if (!player) return { error: `No player named "${input.player_name}" found on this roster.` };
+    playerId = player.id;
+    playerName = player.name;
+  }
+
+  let query = supabase.from("at_bats").select("*").eq("mode", "hitting").in("game_id", gameIds).not("confirmed_at", "is", null);
+  if (playerId) query = query.eq("player_id", playerId);
+  const { data: atBats } = await query;
+  const all = atBats ?? [];
+  const tracked = all.filter((ab) => ab.risp_before !== null);
+  const rispAtBats = tracked.filter((ab) => ab.risp_before === true);
+  const emptyOrFirstOnlyAtBats = tracked.filter((ab) => ab.risp_before === false);
+  const coverage = { trackedAtBats: tracked.length, totalConfirmedAtBats: all.length };
+  const untracked = coverage.totalConfirmedAtBats - coverage.trackedAtBats;
+
+  if (playerId) {
+    const rispLine = computeBattingLines(rispAtBats, []).get(playerId);
+    const emptyLine = computeBattingLines(emptyOrFirstOnlyAtBats, []).get(playerId);
+    return {
+      scope: "player",
+      player: playerName,
+      coverage,
+      risp: rispLine ? { ab: rispLine.ab, h: rispLine.h, avg: formatAvg(rispLine.avg), rbi: rispLine.rbi, hr: rispLine.hr } : { ab: 0, h: 0, avg: null, rbi: 0, hr: 0 },
+      basesEmptyOrFirstOnly: emptyLine
+        ? { ab: emptyLine.ab, h: emptyLine.h, avg: formatAvg(emptyLine.avg), rbi: emptyLine.rbi }
+        : { ab: 0, h: 0, avg: null, rbi: 0 },
+      note: untracked > 0 ? `${untracked} of this player's confirmed at-bats predate RISP tracking and are excluded from both splits above.` : null,
+    };
+  }
+
+  const { data: players } = await supabase.from("players").select("id, name").eq("team_id", teamId);
+  const nameById = new Map((players ?? []).map((p) => [p.id, p.name]));
+  const rispLines = computeBattingLines(rispAtBats, []);
+  const leaders = Array.from(rispLines.values())
+    .filter((l) => l.ab >= RISP_MIN_AB)
+    .sort((a, b) => b.avg - a.avg)
+    .slice(0, 5)
+    .map((l) => ({ player: nameById.get(l.playerId) ?? "Unknown", ab: l.ab, h: l.h, avg: formatAvg(l.avg), rbi: l.rbi }));
+
+  return {
+    scope: "team",
+    coverage,
+    minAbToQualify: RISP_MIN_AB,
+    leaders,
+    note: untracked > 0 ? `${untracked} of ${coverage.totalConfirmedAtBats} confirmed at-bats team-wide predate RISP tracking and are excluded.` : null,
+  };
+}
+
+interface PitcherWorkloadInput {
+  player_name: string;
+  last_n_games?: number;
+}
+
+const WORKLOAD_DEFAULT_GAMES = 5;
+const WORKLOAD_MAX_GAMES = 10;
+
+// Round 3 hardening, tool 4 (pitcher workload): pitch counts are NOT
+// stored per game anywhere -- game_state.pitch_count_for_current_pitcher
+// is live scratch state for the single currently-active game, reset
+// whenever the pitcher changes and overwritten game to game (see
+// game_state's own migration comment); it can never answer "how many
+// pitches did X throw three games ago." What's real and computable: every
+// individual pitch a Full Mode game logs is its own `pitches` row, FK'd
+// to an `at_bats` row that itself carries pitcher_id and game_id -- so
+// "pitches thrown by this pitcher in this game" is a genuine join
+// (pitches -> at_bats.pitcher_id/game_id) that has just never been
+// pre-aggregated anywhere before this tool. Quick Mode games never write
+// to `pitches` at all (that's the whole premise of Quick Mode), so a
+// Quick Mode game in this pitcher's history comes back with
+// pitchesThrown: null and pitchDataAvailable: false -- a real "unknown,"
+// never a false zero that would understate his workload.
+async function executeGetPitcherWorkload(supabase: SupabaseClient, teamId: string, input: PitcherWorkloadInput) {
+  const { data: player } = await supabase.from("players").select("id, name").eq("team_id", teamId).ilike("name", input.player_name).maybeSingle();
+  if (!player) return { error: `No player named "${input.player_name}" found on this roster.` };
+
+  const { data: games } = await supabase.from("games").select("id, game_date, opponent_name, logging_mode").eq("team_id", teamId);
+  const gameById = new Map((games ?? []).map((g) => [g.id, g]));
+  const gameIds = (games ?? []).map((g) => g.id);
+  if (gameIds.length === 0) {
+    return { player: player.name, gamesReturned: 0, games: [], note: "No games logged for this team yet." };
+  }
+
+  const { data: atBats } = await supabase
+    .from("at_bats")
+    .select("id, game_id, is_out, result")
+    .eq("mode", "pitching")
+    .eq("pitcher_id", player.id)
+    .in("game_id", gameIds)
+    .not("confirmed_at", "is", null);
+  const pitcherAtBats = atBats ?? [];
+
+  const atBatIds = pitcherAtBats.map((ab) => ab.id);
+  const pitches = atBatIds.length ? await fetchPitchesForAtBats(supabase, atBatIds) : [];
+  const gameIdByAtBatId = new Map(pitcherAtBats.map((ab) => [ab.id, ab.game_id]));
+  const pitchCountByGame = new Map<string, number>();
+  for (const p of pitches) {
+    const gid = gameIdByAtBatId.get(p.at_bat_id);
+    if (!gid) continue;
+    pitchCountByGame.set(gid, (pitchCountByGame.get(gid) ?? 0) + 1);
+  }
+
+  const outsByGame = new Map<string, number>();
+  const kByGame = new Map<string, number>();
+  for (const ab of pitcherAtBats) {
+    if (ab.is_out) outsByGame.set(ab.game_id, (outsByGame.get(ab.game_id) ?? 0) + 1);
+    if (ab.result === "strikeout" || ab.result === "dropped_third_strike_safe") kByGame.set(ab.game_id, (kByGame.get(ab.game_id) ?? 0) + 1);
+  }
+
+  const appearedGameIds = Array.from(new Set(pitcherAtBats.map((ab) => ab.game_id)));
+  const n = Math.min(WORKLOAD_MAX_GAMES, Math.max(1, input.last_n_games ?? WORKLOAD_DEFAULT_GAMES));
+  const sortedGameIds = appearedGameIds
+    .map((gid) => ({ gid, date: gameById.get(gid)?.game_date ?? "" }))
+    .sort((a, b) => b.date.localeCompare(a.date))
+    .slice(0, n)
+    .map((x) => x.gid);
+
+  const perGame = sortedGameIds.map((gid) => {
+    const g = gameById.get(gid);
+    const outs = outsByGame.get(gid) ?? 0;
+    const fullMode = g?.logging_mode === "full";
+    return {
+      gameDate: g?.game_date ?? null,
+      opponent: g?.opponent_name ?? null,
+      ip: `${Math.floor(outs / 3)}.${outs % 3}`,
+      strikeouts: kByGame.get(gid) ?? 0,
+      pitchesThrown: fullMode ? pitchCountByGame.get(gid) ?? 0 : null,
+      pitchDataAvailable: fullMode,
+    };
+  });
+
+  const gamesWithNoPitchData = perGame.filter((g) => !g.pitchDataAvailable).length;
+  const totalPitchesKnownGames = perGame.reduce((sum, g) => sum + (g.pitchesThrown ?? 0), 0);
+
+  return {
+    player: player.name,
+    gamesReturned: perGame.length,
+    games: perGame,
+    totalPitchesAcrossFullModeGames: totalPitchesKnownGames,
+    note:
+      gamesWithNoPitchData > 0
+        ? `${gamesWithNoPitchData} of these ${perGame.length} game(s) were logged in Quick Mode, which never records individual pitches -- pitch counts for those games are unavailable, not zero.`
+        : null,
+  };
+}
+
 interface CreateSingleGameInput {
   opponent_name: string;
   date: string;
@@ -1229,6 +1441,10 @@ async function runAskKairos(history: KairosMessage[], message: string, testOverr
       return executeGetTeamZoneSummary(supabase, teamId);
     } else if (toolUse.name === "suggest_lineup") {
       return executeSuggestLineup(supabase, teamId, toolUse.input as { pitcher_hand_filter?: "left" | "right" });
+    } else if (toolUse.name === "get_risp_stats") {
+      return executeGetRispStats(supabase, teamId, toolUse.input as RispStatsInput);
+    } else if (toolUse.name === "get_pitcher_workload") {
+      return executeGetPitcherWorkload(supabase, teamId, toolUse.input as PitcherWorkloadInput);
     }
     return { error: "Unknown tool" };
   }

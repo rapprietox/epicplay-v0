@@ -208,6 +208,48 @@ export const KAIROS_TOOLS: Anthropic.Tool[] = [
       },
       required: ["game_id", "new_mode"],
     },
+  },
+  {
+    // Round 3 hardening, tool 3. computeBattingLines already has
+    // everything a RISP split needs once at_bats carries risp_before
+    // (set in both Full and Quick Mode, see kairos-actions.ts's own
+    // comment on executeGetRispStats) -- this tool is the first thing in
+    // KAIROS that reads that column. Separate from query_team_stats
+    // rather than another flag on it: a RISP split is a fundamentally
+    // different question (situational, not seasonal) from everything
+    // that tool already answers, and its honesty caveat (pre-tracking
+    // at-bats excluded, not silently counted as "bases empty") deserves
+    // its own description rather than another paragraph bolted onto an
+    // already-dense one.
+    name: "get_risp_stats",
+    description:
+      "Look up real batting stats with runners in scoring position (RISP -- a runner on 2nd or 3rd when the at-bat began) for one of our own hitters, or a team-wide leaderboard. Use this for ANY question about clutch hitting, hitting with runners on, or performance 'in scoring position' / 'en posicion de anotar'. At-bats logged before RISP tracking existed are excluded from the result and called out in a coverage note -- never silently treated as bases-empty.",
+    input_schema: {
+      type: "object",
+      properties: {
+        player_name: {
+          type: "string",
+          description: "A specific player's name. Omit for a team-wide RISP batting-average leaderboard.",
+        },
+      },
+    },
+  },
+  {
+    // Round 3 hardening, tool 4. Deliberately a join over `pitches` ->
+    // `at_bats`, grouped per game -- see executeGetPitcherWorkload's own
+    // comment for why no pre-aggregated per-game pitch count exists
+    // anywhere to just read instead.
+    name: "get_pitcher_workload",
+    description:
+      "Look up a pitcher's workload across his last N games (default 5, max 10): innings pitched, strikeouts, and pitches thrown per game. Use this for ANY question about pitch counts, workload, fatigue, or 'should we rest him' / 'deberiamos cuidarlo'. Pitches thrown is only available for games logged in Full Mode -- a Quick Mode game in the list comes back with pitchesThrown: null, which means 'not tracked,' never a real zero; say so plainly rather than treating it as evidence of a light workload.",
+    input_schema: {
+      type: "object",
+      properties: {
+        player_name: { type: "string", description: "The pitcher's name." },
+        last_n_games: { type: "number", description: "How many of his most recent games to include. Defaults to 5, capped at 10." },
+      },
+      required: ["player_name"],
+    },
     // Data-reliability batch: a cache_control breakpoint on the LAST tool
     // in the array caches the whole array up to and including it --
     // KAIROS_TOOLS never changes at runtime (it's a module-level
@@ -219,7 +261,11 @@ export const KAIROS_TOOLS: Anthropic.Tool[] = [
     // exchange, since askKairos's second call has to replay the first
     // call's entire context -- this is the single biggest, lowest-risk
     // win available (see askKairos's own comment for the system-prompt
-    // half of this fix).
+    // half of this fix). Moved here (round 3) so it still covers the
+    // whole array now that two more tools were appended after
+    // switch_game_mode -- a breakpoint left on the old last tool would
+    // leave these two permanently uncached, not incorrect, just a
+    // missed saving every single call.
     cache_control: { type: "ephemeral" },
   },
 ];

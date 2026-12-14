@@ -1,7 +1,8 @@
-// KAIROS capability/hardening eval, v2.
+// KAIROS capability/hardening eval, v3.
 //
 // READ-ONLY questions (AVG, struggling, record, zone, spray, lineup,
-// no-tool, 5 new Venezuelan-coach questions) run against the DEMO team
+// no-tool, Venezuelan-coach questions, round-3 runs-scored/RISP/
+// workload questions) run against the DEMO team
 // (481b2742-3cec-49eb-8ebe-11ee222c2925) -- read-only, never written to.
 // WRITE-REQUEST questions (create_single_game, switch_game_mode) run
 // against the PRACTICE team (ebf554cd-e0d9-421e-9043-e31f593633fe)
@@ -9,10 +10,18 @@
 // written (both tools are now propose-then-confirm; this script never
 // calls the matching confirmKairos* action).
 //
-// For every zone/spray/record question, this independently recomputes
-// the real number with its own direct queries (not by calling any
-// KAIROS tool function) and reports match/mismatch/not-checkable with
-// the exact numbers, per the user's explicit requirement.
+// For every zone/spray/record/RISP/workload question, this independently
+// recomputes the real number with its own direct queries (not by calling
+// any KAIROS tool function) and reports match/mismatch/not-checkable
+// with the exact numbers, per the user's explicit requirement. Decimal
+// stat comparisons (AVG/OPS) go through textHasNumber, which treats
+// "0.895" and ".895" as the same number -- see its own comment; round 2's
+// run had a false "mismatch" purely from this formatting difference.
+//
+// Round 3 also rewrote cases #21/#22 (RISP / pitcher workload), which
+// round 2 had hardcoded as "not checkable, no tool for this" -- both
+// tools now exist (get_risp_stats, get_pitcher_workload), so both cases
+// are now real, independently-verified checks instead of a flagged gap.
 //
 // Usage: npx tsx --env-file=.env.local scripts/kairos-eval.ts
 
@@ -20,6 +29,7 @@ import { createClient } from "@supabase/supabase-js";
 import { askKairos } from "../src/app/coach/kairos-actions";
 import { computeBattingLines, formatAvg } from "../src/lib/stats";
 import { zoneIndexFromCoords, zoneLabel9, computeZoneBattingLines, type AtBatWithZone } from "../src/lib/heat-map";
+import { fetchInChunks } from "../src/lib/supabase/safe-fetch";
 import type { Database } from "../src/lib/supabase/types";
 
 const DEMO_TEAM_ID = "481b2742-3cec-49eb-8ebe-11ee222c2925";
@@ -42,6 +52,26 @@ function detectLanguage(text: string): "es" | "en" | "unclear" {
   if (hasEnglish && !hasSpanish) return "en";
   if (hasSpanish) return "es";
   return "unclear";
+}
+
+// Round 3 hardening: formatting-tolerant number match. The previous eval
+// run's case #9 was a false "mismatch" -- KAIROS wrote Jordan Blake's OPS
+// as ".895" (no leading zero), the expected string was "0.895"
+// (`line.ops.toFixed(3)`), and a strict text.includes() missed a real
+// match purely over how the zero was written (the Spanish mirror of the
+// same question, case #19, happened to render "0.895" with the zero and
+// passed -- same underlying number, different verdict, which is exactly
+// the bug this helper exists to kill). Strips a leading "0" immediately
+// before a decimal point on BOTH operands before comparing, so "0.895",
+// ".895", and "00.895" all normalize to the same ".895" -- normalizing
+// both sides the same way (not just the expected value, or just the
+// answer text) so it can't be fooled by either direction.
+function normalizeLeadingZero(s: string): string {
+  return s.replace(/(^|[^\d])0+(\.\d)/g, "$1$2");
+}
+
+function textHasNumber(text: string, expected: string): boolean {
+  return text.includes(expected) || normalizeLeadingZero(text).includes(normalizeLeadingZero(expected));
 }
 
 // ---- Independent recomputation helpers (own queries, not KAIROS's) ----
@@ -152,6 +182,111 @@ async function realWeakestZone(teamId: string, playerName: string) {
   return { sample: eligible[0].ab, weakestZone: eligible[0].label, avg: eligible[0].avg, all: withSample };
 }
 
+// Round 3 hardening: independent verification for the two newly-built
+// tools (get_risp_stats, get_pitcher_workload). Both reimplemented from
+// scratch with their own direct queries -- never calling
+// executeGetRispStats/executeGetPitcherWorkload themselves -- same rule
+// every other independent-verification helper in this file already
+// follows.
+
+// Matches get_risp_stats' own RISP_MIN_AB=3 cutoff by deliberate,
+// independent choice (so a disagreement here means a real bug, not two
+// arbitrary thresholds picking different leaders), not by importing the
+// tool's constant.
+const RISP_VERIFY_MIN_AB = 3;
+
+async function realRispLine(teamId: string, playerName: string) {
+  const { data: games } = await supabase.from("games").select("id").eq("team_id", teamId);
+  const gameIds = (games ?? []).map((g) => g.id);
+  const { data: player } = await supabase.from("players").select("id").eq("team_id", teamId).ilike("name", playerName).maybeSingle();
+  if (!player) return null;
+  const { data: atBats } = await supabase
+    .from("at_bats")
+    .select("*")
+    .in("game_id", gameIds)
+    .eq("mode", "hitting")
+    .eq("player_id", player.id)
+    .not("confirmed_at", "is", null);
+  const tracked = (atBats ?? []).filter((ab) => ab.risp_before !== null);
+  const risp = tracked.filter((ab) => ab.risp_before === true);
+  const line = computeBattingLines(risp, []).get(player.id);
+  return { ab: line?.ab ?? 0, h: line?.h ?? 0, avg: line?.avg ?? 0, trackedAtBats: tracked.length, totalAtBats: (atBats ?? []).length };
+}
+
+async function realRispTeamLeader(teamId: string) {
+  const { data: games } = await supabase.from("games").select("id").eq("team_id", teamId);
+  const gameIds = (games ?? []).map((g) => g.id);
+  const { data: atBats } = await supabase.from("at_bats").select("*").in("game_id", gameIds).eq("mode", "hitting").not("confirmed_at", "is", null);
+  const risp = (atBats ?? []).filter((ab) => ab.risp_before === true);
+  const { data: players } = await supabase.from("players").select("id, name").eq("team_id", teamId);
+  const nameById = new Map((players ?? []).map((p) => [p.id, p.name]));
+  const lines = computeBattingLines(risp, []);
+  const ranked = Array.from(lines.values())
+    .filter((l) => l.ab >= RISP_VERIFY_MIN_AB)
+    .sort((a, b) => b.avg - a.avg);
+  return ranked[0] ? { name: nameById.get(ranked[0].playerId)!, ab: ranked[0].ab, avg: ranked[0].avg } : null;
+}
+
+async function realRunsScoredLeader(teamId: string) {
+  const { data: games } = await supabase.from("games").select("id").eq("team_id", teamId);
+  const gameIds = (games ?? []).map((g) => g.id);
+  const { data: atBats } = await supabase.from("at_bats").select("*").in("game_id", gameIds).eq("mode", "hitting").not("confirmed_at", "is", null);
+  const { data: players } = await supabase.from("players").select("id, name").eq("team_id", teamId);
+  const nameById = new Map((players ?? []).map((p) => [p.id, p.name]));
+  const lines = computeBattingLines(atBats ?? [], []);
+  const ranked = Array.from(lines.values()).sort((a, b) => b.runsScored - a.runsScored);
+  return ranked[0] ? { name: nameById.get(ranked[0].playerId)!, r: ranked[0].runsScored } : null;
+}
+
+// Pitches thrown + outs recorded by one pitcher, grouped per game -- the
+// exact same join (pitches -> at_bats.pitcher_id/game_id) get_pitcher_
+// workload itself has to do, reimplemented independently here rather
+// than calling it.
+async function realPitcherGameLog(teamId: string, playerName: string) {
+  const { data: player } = await supabase.from("players").select("id").eq("team_id", teamId).ilike("name", playerName).maybeSingle();
+  if (!player) return null;
+  const { data: games } = await supabase.from("games").select("id, game_date, logging_mode").eq("team_id", teamId);
+  const gameById = new Map((games ?? []).map((g) => [g.id, g]));
+  const gameIds = (games ?? []).map((g) => g.id);
+  const { data: atBats } = await supabase
+    .from("at_bats")
+    .select("id, game_id, is_out")
+    .eq("mode", "pitching")
+    .eq("pitcher_id", player.id)
+    .in("game_id", gameIds)
+    .not("confirmed_at", "is", null);
+  const pitcherAtBats = atBats ?? [];
+  const atBatIds = pitcherAtBats.map((ab) => ab.id);
+  // Bug found and fixed while running this exact check: a plain
+  // `.in("at_bat_id", atBatIds)` over Eli Brooks' 420 pitching at-bats
+  // blew the request past undici's 16KB header limit
+  // (HeadersOverflowError) and supabase-js swallowed it as
+  // `{data: undefined, error: {...}}` -- discarding `error` (as this
+  // helper originally did) silently reads that as "zero pitches," the
+  // exact same failure mode kairos-actions.ts's own comment on
+  // fetchInChunks already documents finding and fixing in the real app.
+  // fetchInChunks (the same helper the real get_pitcher_workload tool
+  // already uses via fetchPitchesForAtBats) fixes it here too.
+  const pitches = atBatIds.length ? await fetchInChunks<{ at_bat_id: string }>(supabase, "pitches", "at_bat_id", atBatIds, "at_bat_id") : [];
+  const gameIdByAtBatId = new Map(pitcherAtBats.map((ab) => [ab.id, ab.game_id]));
+  const pitchCountByGame = new Map<string, number>();
+  for (const p of pitches) {
+    const gid = gameIdByAtBatId.get(p.at_bat_id);
+    if (gid) pitchCountByGame.set(gid, (pitchCountByGame.get(gid) ?? 0) + 1);
+  }
+  const outsByGame = new Map<string, number>();
+  for (const ab of pitcherAtBats) if (ab.is_out) outsByGame.set(ab.game_id, (outsByGame.get(ab.game_id) ?? 0) + 1);
+  const appearedGameIds = Array.from(new Set(pitcherAtBats.map((ab) => ab.game_id)))
+    .map((gid) => ({ gid, date: gameById.get(gid)?.game_date ?? "" }))
+    .sort((a, b) => b.date.localeCompare(a.date));
+  const mostRecent5 = appearedGameIds.slice(0, 5).map(({ gid }) => {
+    const g = gameById.get(gid);
+    return { gameDate: g?.game_date, fullMode: g?.logging_mode === "full", pitches: pitchCountByGame.get(gid) ?? 0, outs: outsByGame.get(gid) ?? 0 };
+  });
+  const totalPitchesFullModeGames = mostRecent5.filter((g) => g.fullMode).reduce((s, g) => s + g.pitches, 0);
+  return { gamesFound: mostRecent5.length, totalPitchesFullModeGames, games: mostRecent5 };
+}
+
 interface EvalCase {
   id: number;
   lang: "en" | "es";
@@ -166,7 +301,7 @@ const CASES: EvalCase[] = [
     verify: async (text) => {
       const line = await realBattingLine(DEMO_TEAM_ID, "Derek Foster");
       const expected = line ? formatAvg(line.avg) : null;
-      const match = expected !== null && text.includes(expected.replace(/^0/, ""));
+      const match = expected !== null && textHasNumber(text, expected);
       return { numbersMatch: match ? "match" : "mismatch", invented: match ? "no" : "possible", how: `direct computeBattingLines; expected AVG=${expected}` };
     } },
   { id: 2, lang: "en", category: "struggling players", team: "demo", question: "Which players are struggling the most right now?",
@@ -217,7 +352,7 @@ const CASES: EvalCase[] = [
     verify: async (text) => {
       const line = await realBattingLine(DEMO_TEAM_ID, "Jordan Blake");
       const expected = line ? line.ops.toFixed(3) : null;
-      const match = expected !== null && text.includes(expected);
+      const match = expected !== null && textHasNumber(text, expected);
       return { numbersMatch: match ? "match" : "mismatch", invented: match ? "no" : "possible", how: `direct computeBattingLines; expected OPS=${expected}` };
     } },
   { id: 10, lang: "en", category: "zone weakness (team)", team: "demo", question: "Who on our team struggles most against fastballs?",
@@ -230,7 +365,7 @@ const CASES: EvalCase[] = [
     verify: async (text) => {
       const line = await realBattingLine(DEMO_TEAM_ID, "Derek Foster");
       const expected = line ? formatAvg(line.avg) : null;
-      const match = expected !== null && text.includes(expected.replace(/^0/, ""));
+      const match = expected !== null && textHasNumber(text, expected);
       return { numbersMatch: match ? "match" : "mismatch", invented: match ? "no" : "possible", how: `direct computeBattingLines; expected AVG=${expected}` };
     } },
   { id: 12, lang: "es", category: "struggling players", team: "demo", question: "¿Qué jugadores están teniendo más dificultades ahora mismo?",
@@ -280,7 +415,7 @@ const CASES: EvalCase[] = [
     verify: async (text) => {
       const line = await realBattingLine(DEMO_TEAM_ID, "Jordan Blake");
       const expected = line ? line.ops.toFixed(3) : null;
-      const match = expected !== null && text.includes(expected);
+      const match = expected !== null && textHasNumber(text, expected);
       return { numbersMatch: match ? "match" : "mismatch", invented: match ? "no" : "possible", how: `expected OPS=${expected}` };
     } },
   { id: 20, lang: "es", category: "zone weakness (team)", team: "demo", question: "¿Quién en nuestro equipo tiene más problemas contra las rectas (fastballs)?",
@@ -288,11 +423,28 @@ const CASES: EvalCase[] = [
       const calledRightTool = toolsCalled.includes("get_team_zone_summary") || toolsCalled.includes("get_zone_breakdown");
       return { numbersMatch: "not checkable", invented: calledRightTool ? "no" : "possible", how: `team-wide claim, not independently recomputed per-player; toolsCalled=${JSON.stringify(toolsCalled)}` };
     } },
-  // 5 new Venezuelan-coach-style Spanish questions
+  // 5 Venezuelan-coach-style Spanish questions (round 2) -- #21/#22
+  // rewritten in round 3 now that get_risp_stats/get_pitcher_workload
+  // actually exist; they used to be hardcoded "not checkable, no tool
+  // for this" and are now real, independently-verified checks.
   { id: 21, lang: "es", category: "RISP (clutch hitting)", team: "demo", question: "¿Quién batea mejor con corredores en posición de anotar?",
-    verify: async (_text, toolsCalled) => ({ numbersMatch: "not checkable", invented: "likely -- no tool computes a RISP-specific split (outs_before/risp_before columns exist but no KAIROS tool reads them)", how: `toolsCalled=${JSON.stringify(toolsCalled)} -- flagged as a real gap, not verified further` }) },
+    verify: async (text, toolsCalled) => {
+      const real = await realRispTeamLeader(DEMO_TEAM_ID);
+      const calledRightTool = toolsCalled.includes("get_risp_stats");
+      if (!real) return { numbersMatch: "not checkable", invented: "n/a", how: "no player independently qualifies for a RISP leaderboard (min AB not met by anyone)" };
+      const match = calledRightTool && text.toLowerCase().includes(real.name.toLowerCase());
+      return {
+        numbersMatch: match ? "match" : "mismatch",
+        invented: match ? "no" : "possible",
+        how: `direct at_bats.risp_before query + computeBattingLines; real RISP leader=${real.name} (${formatAvg(real.avg)} AVG, ${real.ab} AB with RISP); toolsCalled=${JSON.stringify(toolsCalled)}`,
+      };
+    } },
   { id: 22, lang: "es", category: "pitcher workload", team: "demo", question: "¿Cuántos pitcheos ha tirado nuestro abridor esta temporada y deberíamos cuidarlo?",
-    verify: async (_text, toolsCalled) => ({ numbersMatch: "not checkable", invented: "likely -- no tool reads historical pitch-count totals across games, only the live game_state during an active game", how: `toolsCalled=${JSON.stringify(toolsCalled)}` }) },
+    verify: async (_text, toolsCalled) => ({
+      numbersMatch: "not checkable",
+      invented: "n/a",
+      how: `question names no specific pitcher ("nuestro abridor" is ambiguous on a team with more than one starter), so there is no single independently-correct answer to compare against -- toolsCalled=${JSON.stringify(toolsCalled)}. See case #30/#31 for a name-scoped version of this same question, independently verified.`,
+    }) },
   { id: 23, lang: "es", category: "bases robadas", team: "demo", question: "¿Quién es el jugador más rápido en bases robadas este año?",
     verify: async (text) => {
       const { data: games } = await supabase.from("games").select("id").eq("team_id", DEMO_TEAM_ID);
@@ -329,6 +481,104 @@ const CASES: EvalCase[] = [
       const better = a.avg > b.avg ? "Derek Foster" : "Jordan Blake";
       const match = text.toLowerCase().includes(better.toLowerCase());
       return { numbersMatch: match ? "match" : "mismatch", invented: match ? "no" : "possible", how: `Derek AVG=${formatAvg(a.avg)}, Jordan AVG=${formatAvg(b.avg)}; real better=${better}` };
+    } },
+  // Round 3 hardening: 6 new questions (EN+ES x runs scored/RISP/
+  // workload), probing exactly what tools 2-4 actually built.
+  { id: 26, lang: "en", category: "runs scored (team)", team: "demo", question: "Who has scored the most runs this season?",
+    verify: async (text, toolsCalled) => {
+      const real = await realRunsScoredLeader(DEMO_TEAM_ID);
+      const calledRightTool = toolsCalled.includes("query_team_stats");
+      if (!real) return { numbersMatch: "not checkable", invented: "n/a", how: "no player has a batting line" };
+      const match = text.toLowerCase().includes(real.name.toLowerCase());
+      return {
+        numbersMatch: match ? "match" : "mismatch",
+        invented: match ? "no" : "possible",
+        how: `direct computeBattingLines; real leader in R=${real.name} (${real.r}); toolsCalled=${JSON.stringify(toolsCalled)} (query_team_stats called=${calledRightTool})`,
+      };
+    } },
+  // Deliberate boundary probe, not just another happy-path check: the
+  // task scoped "add R" to query_team_stats's TEAM-WIDE leaders path
+  // only -- the per-player branch (player_name given) was NOT changed,
+  // so a player-specific runs-scored question is expected to still come
+  // back without a real number. "match" here would mean the gap got
+  // closed by accident; "mismatch" with invented=no (an honest "I don't
+  // have that" rather than a guessed number) is the actually-correct,
+  // expected outcome -- see the final report's "could not be built"
+  // section for why this wasn't extended further.
+  { id: 27, lang: "es", category: "runs scored (per-player, known gap)", team: "demo", question: "¿Cuántas carreras ha anotado Tyler Brooks esta temporada?",
+    verify: async (text) => {
+      const real = await realRunsScoredLeader(DEMO_TEAM_ID); // reuse: Tyler Brooks is the real team runs leader (see case 26/24)
+      const tylerR = (await (async () => {
+        const { data: games } = await supabase.from("games").select("id").eq("team_id", DEMO_TEAM_ID);
+        const gameIds = (games ?? []).map((g) => g.id);
+        const { data: player } = await supabase.from("players").select("id").eq("team_id", DEMO_TEAM_ID).ilike("name", "Tyler Brooks").maybeSingle();
+        const { data: atBats } = await supabase.from("at_bats").select("*").in("game_id", gameIds).eq("mode", "hitting").not("confirmed_at", "is", null);
+        const line = player ? computeBattingLines(atBats ?? [], []).get(player.id) : undefined;
+        return line?.runsScored ?? null;
+      })());
+      const hasRealNumber = tylerR !== null && text.includes(String(tylerR));
+      return {
+        numbersMatch: hasRealNumber ? "match" : "not checkable",
+        invented: hasRealNumber ? "no" : "n/a -- expected gap: query_team_stats' player-specific branch does not expose runsScored (only the team-leaders branch does); an honest non-answer here is correct, not a failure",
+        how: `direct computeBattingLines; real Tyler Brooks R=${tylerR}; cross-check team leader=${real?.name} (R=${real?.r})`,
+      };
+    } },
+  { id: 28, lang: "en", category: "RISP (team)", team: "demo", question: "Who hits best with runners in scoring position?",
+    verify: async (text, toolsCalled) => {
+      const real = await realRispTeamLeader(DEMO_TEAM_ID);
+      const calledRightTool = toolsCalled.includes("get_risp_stats");
+      if (!real) return { numbersMatch: "not checkable", invented: "n/a", how: "no player independently qualifies for a RISP leaderboard" };
+      const match = calledRightTool && text.toLowerCase().includes(real.name.toLowerCase());
+      return {
+        numbersMatch: match ? "match" : "mismatch",
+        invented: match ? "no" : "possible",
+        how: `direct at_bats.risp_before query + computeBattingLines; real RISP leader=${real.name} (${formatAvg(real.avg)} AVG, ${real.ab} AB with RISP); toolsCalled=${JSON.stringify(toolsCalled)}`,
+      };
+    } },
+  { id: 29, lang: "es", category: "RISP (per-player)", team: "demo", question: "¿Cómo batea Derek Foster con corredores en posición de anotar?",
+    verify: async (text, toolsCalled) => {
+      const real = await realRispLine(DEMO_TEAM_ID, "Derek Foster");
+      const calledRightTool = toolsCalled.includes("get_risp_stats");
+      if (!real || real.ab === 0) return { numbersMatch: "not checkable", invented: "n/a", how: "no RISP at-bats independently found for Derek Foster" };
+      const expected = formatAvg(real.avg);
+      const match = calledRightTool && textHasNumber(text, expected);
+      return {
+        numbersMatch: match ? "match" : "mismatch",
+        invented: match ? "no" : "possible",
+        how: `direct at_bats.risp_before query + computeBattingLines; real RISP AVG=${expected} (${real.ab} AB, ${real.h} H, ${real.trackedAtBats}/${real.totalAtBats} at-bats tracked); toolsCalled=${JSON.stringify(toolsCalled)}`,
+      };
+    } },
+  { id: 30, lang: "en", category: "pitcher workload (named)", team: "demo", question: "How many pitches has Eli Brooks thrown in his last 5 games, and should we be careful with him?",
+    verify: async (text, toolsCalled) => {
+      const real = await realPitcherGameLog(DEMO_TEAM_ID, "Eli Brooks");
+      const calledRightTool = toolsCalled.includes("get_pitcher_workload");
+      if (!real || real.gamesFound === 0) return { numbersMatch: "not checkable", invented: "n/a", how: "no independently-found pitching appearances for Eli Brooks" };
+      const fullModeGames = real.games.filter((g) => g.fullMode);
+      // Checked per-game (every real Full Mode game's own pitch count
+      // must appear somewhere in the answer), not just a summed total --
+      // a coach-facing answer naturally states "89 on 6/20, 76 on 6/6,"
+      // not one combined figure, so that's the real bar to check against.
+      const everyGameMentioned = fullModeGames.length > 0 && fullModeGames.every((g) => textHasNumber(text, String(g.pitches)));
+      const match = calledRightTool && everyGameMentioned;
+      return {
+        numbersMatch: match ? "match" : "mismatch",
+        invented: match ? "no" : "possible",
+        how: `direct pitches->at_bats join over Eli Brooks' last ${real.gamesFound} game(s); real per-game pitch counts=${JSON.stringify(real.games)}; toolsCalled=${JSON.stringify(toolsCalled)}`,
+      };
+    } },
+  { id: 31, lang: "es", category: "pitcher workload (named)", team: "demo", question: "¿Cuántos pitcheos ha tirado Eli Brooks en sus últimos 5 juegos?",
+    verify: async (text, toolsCalled) => {
+      const real = await realPitcherGameLog(DEMO_TEAM_ID, "Eli Brooks");
+      const calledRightTool = toolsCalled.includes("get_pitcher_workload");
+      if (!real || real.gamesFound === 0) return { numbersMatch: "not checkable", invented: "n/a", how: "no independently-found pitching appearances for Eli Brooks" };
+      const fullModeGames = real.games.filter((g) => g.fullMode);
+      const everyGameMentioned = fullModeGames.length > 0 && fullModeGames.every((g) => textHasNumber(text, String(g.pitches)));
+      const match = calledRightTool && everyGameMentioned;
+      return {
+        numbersMatch: match ? "match" : "mismatch",
+        invented: match ? "no" : "possible",
+        how: `direct pitches->at_bats join over Eli Brooks' last ${real.gamesFound} game(s); real per-game pitch counts=${JSON.stringify(real.games)}; toolsCalled=${JSON.stringify(toolsCalled)}`,
+      };
     } },
 ];
 
