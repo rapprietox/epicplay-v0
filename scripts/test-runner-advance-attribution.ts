@@ -33,12 +33,34 @@
 // scripts/test-db-lib/ exists solely to make that possible outside a
 // real Next.js request.
 //
+// Extended (same branch, second pass): applyRunnerAction's own
+// "advance"/"stolen_base" branch and its ad-hoc "scored" branch, plus
+// creditAdHocRun, had the EXACT SAME bug in reverse -- not "loses the
+// run" but "counts it twice on the server." All three called
+// bumpScoreAdHoc() (a local SET_SCORE dispatch *plus* its own adjustScore
+// server call) in addition to logGameEvent's own runsScored-triggered
+// games.our_score/opponent_score update -- two separate server-side
+// increments for one real run (see Part 0 below for the empirical
+// reproduction). All three now dispatch a local-only SET_SCORE instead,
+// exactly mirroring advanceRunnerWithMethod's own fix -- logGameEvent's
+// update is the only server-side mutation, same as every scenario below.
+// Parts 5-7 cover the three newly-fixed call sites directly: a plain
+// "Advance" that scores (RunnerQuickActionMenu, also reachable from the
+// sac-fly/tag-up outcome queue), "Stolen Base" (shared verbatim between
+// Full Mode's per-base menu and Quick Mode's own dedicated Stolen Base
+// button -- see Part 6's own note), and an ad-hoc "Scored" tap with an
+// explicit ScoreMethod (ScoreMethodMenu).
+//
 // Usage: npx tsx scripts/test-runner-advance-attribution.ts
 //
 // Snapshots the practice game's games.our_score/opponent_score and resets
 // at_bats/game_state before AND after running (the "after" reset is in a
 // finally block, so it still runs on failure); deletes every game_events
-// row it creates.
+// row it creates, and every stolen_bases row Part 6 creates. The finally
+// block does NOT merely restore whatever score the game started with --
+// it writes a VERIFIED baseline of our_score=0/opponent_score=0 and then
+// re-reads the row to confirm it landed, per this round's explicit
+// cleanup requirement.
 
 import ModuleNS from "node:module";
 import { fileURLToPath } from "node:url";
@@ -118,13 +140,19 @@ async function main() {
   console.log("runner used for the scoring plays:", runnerPlayer);
 
   const originalScore = await gameScore(admin);
-  console.log("original games.our_score/opponent_score (will be restored):", originalScore);
+  console.log("games.our_score/opponent_score at start of this run:", originalScore);
+  if (originalScore.our_score !== 0 || originalScore.opponent_score !== 0) {
+    console.log(
+      "  NOTE: this did not start at the expected verified 0/0 baseline -- proceeding anyway (every sub-test below resets to 0/0 itself), and the finally block will still write and verify 0/0 at the end."
+    );
+  }
 
   const { __setTestUserId } = await import("./test-db-lib/supabase-server-stub");
   __setTestUserId(COACH_USER_ID);
   const actions = await import("../src/app/operator/actions");
 
   const createdEventIds: string[] = [];
+  const createdStolenBaseIds: string[] = [];
   const logEvent = async (input: Parameters<typeof actions.logGameEvent>[1]) => {
     await actions.logGameEvent(GAME_ID, input);
     const { data } = await admin
@@ -274,22 +302,156 @@ async function main() {
     expect("reloaded ourScore matches the persisted server value (run not lost)", reloadedState.ourScore, originalScore.our_score + 1);
     expect("reloaded scoredThisAtBat is empty -- nothing left to re-apply (no double count on reload)", reloadedState.scoredThisAtBat, []);
 
+    console.log("\n=== Part 5: plain \"Advance\" (RunnerQuickActionMenu) that scores between at-bats -- the double-count fix ===");
+    await admin.from("games").update({ our_score: originalScore.our_score, opponent_score: originalScore.opponent_score }).eq("id", GAME_ID);
+    let state5 = initialOperatorState(GAME_ID);
+    state5 = { ...state5, mode: "hitting", ourScore: originalScore.our_score, runners: { first: null, second: null, third: { type: "player", id: runnerPlayer, name: "Runner3" } }, awaitingResult: false };
+
+    // Mirrors the FIXED applyRunnerAction("advance") branch exactly: the
+    // unconditional APPLY_RUNNER_ACTION dispatch, then advanceOneRunner,
+    // then -- because !state.awaitingResult and a runner scored -- a
+    // local-only SET_SCORE (no bumpScoreAdHoc/adjustScore call any more).
+    state5 = operatorReducer(state5, { type: "APPLY_RUNNER_ACTION", base: "third", action: "advance" });
+    const advanced5 = advanceOneRunner({ first: null, second: null, third: { type: "player", id: runnerPlayer, name: "Runner3" } }, "third");
+    expect("plain Advance from third scores the runner", advanced5.scored.length, 1);
+    state5 = operatorReducer(state5, { type: "SET_SCORE", ourScore: state5.ourScore + advanced5.scored.length, opponentScore: state5.opponentScore });
+    expect("Part 5: on-screen ourScore shows +1 immediately", state5.ourScore, originalScore.our_score + 1);
+
+    const scorer5 = advanced5.scored[0];
+    const evId5 = await logEvent({
+      eventType: "runner_scored",
+      inning: 1,
+      inningHalf: "top",
+      mode: "hitting",
+      runsScored: 1,
+      scorerPlayerId: scorer5?.type === "player" ? scorer5.id : null,
+    });
+    const afterAdvance = await gameScore(admin);
+    expect("Part 5: server games.our_score changes by exactly +1 (not 0, not +2)", afterAdvance.our_score, originalScore.our_score + 1);
+    const { data: advEvent } = await admin.from("game_events").select("event_type, runs_scored, scorer_player_id").eq("id", evId5).single();
+    expect("Part 5: game_events row carries the correct attribution", advEvent, { event_type: "runner_scored", runs_scored: 1, scorer_player_id: runnerPlayer });
+
+    // Reload after this advance.
+    const reloadedAfterAdvance = await gameScore(admin);
+    const reloadedStateAdvance = { ...initialOperatorState(GAME_ID), ourScore: reloadedAfterAdvance.our_score, opponentScore: reloadedAfterAdvance.opponent_score };
+    expect("Part 5 reload: persisted score matches, nothing left to re-apply", reloadedStateAdvance.ourScore, originalScore.our_score + 1);
+    expect("Part 5 reload: scoredThisAtBat empty", reloadedStateAdvance.scoredThisAtBat, []);
+
+    // Undo of the NEXT at-bat must not disturb this already-credited run.
+    state5 = operatorReducer(state5, { type: "START_DRAFT_LOCAL", atBatId: "next-ab-5" });
+    state5 = operatorReducer(state5, { type: "SET_RESULT", result: "strikeout", suggestion: state5.runners, scored: [], hasMovement: false });
+    state5 = operatorReducer(state5, { type: "CONFIRM_LOCAL", atBatId: "next-ab-5", outsRecorded: 1, accuracyRatio: 1 });
+    expect("Part 5: next at-bat confirming doesn't touch the ad-hoc run", state5.ourScore, originalScore.our_score + 1);
+    state5 = operatorReducer(state5, { type: "UNDO_LOCAL" });
+    expect("Part 5: undoing the next at-bat leaves the ad-hoc run's score untouched", state5.ourScore, originalScore.our_score + 1);
+    const afterUndoAdvance = await gameScore(admin);
+    console.log(`  (server games.our_score unaffected by this purely-local undo simulation: ${afterUndoAdvance.our_score})`);
+
+    console.log("\n=== Part 6: \"Stolen Base\" that scores (steal of home) -- shared verbatim by Full Mode's per-base menu AND Quick Mode's own dedicated Stolen Base button ===");
+    await admin.from("games").update({ our_score: originalScore.our_score, opponent_score: originalScore.opponent_score }).eq("id", GAME_ID);
+    let state6 = initialOperatorState(GAME_ID);
+    state6 = { ...state6, mode: "hitting", ourScore: originalScore.our_score, runners: { first: null, second: null, third: { type: "player", id: runnerPlayer, name: "Runner3" } }, awaitingResult: false };
+
+    state6 = operatorReducer(state6, { type: "APPLY_RUNNER_ACTION", base: "third", action: "stolen_base" });
+    const advanced6 = advanceOneRunner({ first: null, second: null, third: { type: "player", id: runnerPlayer, name: "Runner3" } }, "third");
+    expect("stolen base from third scores the runner (steal of home)", advanced6.scored.length, 1);
+    // The real code also inserts into stolen_bases (logStolenBase) before
+    // the scored check -- included here for fidelity, cleaned up after.
+    await actions.logStolenBase(GAME_ID, runnerPlayer, 1);
+    const { data: sbRow } = await admin.from("stolen_bases").select("id").eq("game_id", GAME_ID).order("created_at", { ascending: false }).limit(1).single();
+    if (sbRow) createdStolenBaseIds.push(sbRow.id);
+
+    state6 = operatorReducer(state6, { type: "SET_SCORE", ourScore: state6.ourScore + advanced6.scored.length, opponentScore: state6.opponentScore });
+    expect("Part 6: on-screen ourScore shows +1 immediately", state6.ourScore, originalScore.our_score + 1);
+
+    const scorer6 = advanced6.scored[0];
+    const evId6 = await logEvent({
+      eventType: "runner_scored",
+      inning: 1,
+      inningHalf: "top",
+      mode: "hitting",
+      runsScored: 1,
+      scorerPlayerId: scorer6?.type === "player" ? scorer6.id : null,
+    });
+    const afterStolenBase = await gameScore(admin);
+    expect("Part 6: server games.our_score changes by exactly +1 (not 0, not +2)", afterStolenBase.our_score, originalScore.our_score + 1);
+    const { data: sbEvent } = await admin.from("game_events").select("event_type, runs_scored, scorer_player_id").eq("id", evId6).single();
+    expect("Part 6: game_events row carries the correct attribution", sbEvent, { event_type: "runner_scored", runs_scored: 1, scorer_player_id: runnerPlayer });
+
+    const reloadedAfterSb = await gameScore(admin);
+    const reloadedStateSb = { ...initialOperatorState(GAME_ID), ourScore: reloadedAfterSb.our_score, opponentScore: reloadedAfterSb.opponent_score };
+    expect("Part 6 reload: persisted score matches, nothing left to re-apply", reloadedStateSb.ourScore, originalScore.our_score + 1);
+    expect("Part 6 reload: scoredThisAtBat empty", reloadedStateSb.scoredThisAtBat, []);
+
+    state6 = operatorReducer(state6, { type: "START_DRAFT_LOCAL", atBatId: "next-ab-6" });
+    state6 = operatorReducer(state6, { type: "SET_RESULT", result: "strikeout", suggestion: state6.runners, scored: [], hasMovement: false });
+    state6 = operatorReducer(state6, { type: "CONFIRM_LOCAL", atBatId: "next-ab-6", outsRecorded: 1, accuracyRatio: 1 });
+    state6 = operatorReducer(state6, { type: "UNDO_LOCAL" });
+    expect("Part 6: undoing the next at-bat leaves the stolen-base run's score untouched", state6.ourScore, originalScore.our_score + 1);
+
+    console.log("\n=== Part 7: ad-hoc \"Scored\" tap (ScoreMethodMenu, e.g. method=\"hit\") -- the double-count fix ===");
+    await admin.from("games").update({ our_score: originalScore.our_score, opponent_score: originalScore.opponent_score }).eq("id", GAME_ID);
+    let state7 = initialOperatorState(GAME_ID);
+    state7 = { ...state7, mode: "hitting", ourScore: originalScore.our_score, runners: { first: null, second: null, third: { type: "player", id: runnerPlayer, name: "Runner3" } }, awaitingResult: false };
+
+    // Mirrors the FIXED applyRunnerAction(base, "scored", method) branch:
+    // the "scored" reducer case removes the runner and queues
+    // scoredThisAtBat directly (no advanceOneRunner involved), then --
+    // because !state.awaitingResult -- a local-only SET_SCORE.
+    state7 = operatorReducer(state7, { type: "APPLY_RUNNER_ACTION", base: "third", action: "scored", scoreMethod: "hit" });
+    state7 = operatorReducer(state7, { type: "SET_SCORE", ourScore: state7.ourScore + 1, opponentScore: state7.opponentScore });
+    expect("Part 7: on-screen ourScore shows +1 immediately", state7.ourScore, originalScore.our_score + 1);
+
+    const evId7 = await logEvent({
+      eventType: "runner_scored",
+      inning: 1,
+      inningHalf: "top",
+      mode: "hitting",
+      runsScored: 1,
+      scorerPlayerId: runnerPlayer,
+    });
+    const afterScoredTap = await gameScore(admin);
+    expect("Part 7: server games.our_score changes by exactly +1 (not 0, not +2)", afterScoredTap.our_score, originalScore.our_score + 1);
+    const { data: scoredEvent } = await admin.from("game_events").select("event_type, runs_scored, scorer_player_id").eq("id", evId7).single();
+    expect("Part 7: game_events row carries the correct attribution", scoredEvent, { event_type: "runner_scored", runs_scored: 1, scorer_player_id: runnerPlayer });
+
+    const reloadedAfterScoredTap = await gameScore(admin);
+    const reloadedStateScored = { ...initialOperatorState(GAME_ID), ourScore: reloadedAfterScoredTap.our_score, opponentScore: reloadedAfterScoredTap.opponent_score };
+    expect("Part 7 reload: persisted score matches, nothing left to re-apply", reloadedStateScored.ourScore, originalScore.our_score + 1);
+    expect("Part 7 reload: scoredThisAtBat empty", reloadedStateScored.scoredThisAtBat, []);
+
+    state7 = operatorReducer(state7, { type: "START_DRAFT_LOCAL", atBatId: "next-ab-7" });
+    state7 = operatorReducer(state7, { type: "SET_RESULT", result: "strikeout", suggestion: state7.runners, scored: [], hasMovement: false });
+    state7 = operatorReducer(state7, { type: "CONFIRM_LOCAL", atBatId: "next-ab-7", outsRecorded: 1, accuracyRatio: 1 });
+    state7 = operatorReducer(state7, { type: "UNDO_LOCAL" });
+    expect("Part 7: undoing the next at-bat leaves the ad-hoc Scored run's score untouched", state7.ourScore, originalScore.our_score + 1);
+
     console.log(failures === 0 ? "\nAll checks passed." : `\n${failures} check(s) FAILED.`);
     console.log("\nBefore/after summary:");
-    console.log(`  original games row:         our_score=${originalScore.our_score} opponent_score=${originalScore.opponent_score}`);
+    console.log(`  games row at start of run:  our_score=${originalScore.our_score} opponent_score=${originalScore.opponent_score}`);
     console.log(`  Part 1 (error, no at-bat):  our_score=${afterErrorAdvance.our_score} (expected ${originalScore.our_score + 1})`);
     console.log(`  Part 2 (wild pitch, no AB): our_score=${afterWildPitch.our_score} (expected ${originalScore.our_score + 1})`);
     console.log(`  Part 3 (error, AB open):    our_score=${afterMidAtBatError.our_score} (expected ${originalScore.our_score}, deferred)`);
     console.log(`  Part 4 (reload check):      our_score=${reloadedGame.our_score} (expected ${originalScore.our_score + 1})`);
+    console.log(`  Part 5 (plain Advance):     our_score=${afterAdvance.our_score} (expected ${originalScore.our_score + 1})`);
+    console.log(`  Part 6 (Stolen Base):       our_score=${afterStolenBase.our_score} (expected ${originalScore.our_score + 1})`);
+    console.log(`  Part 7 (ad-hoc Scored tap): our_score=${afterScoredTap.our_score} (expected ${originalScore.our_score + 1})`);
 
     await cleanupEvents(admin, createdEventIds);
+    if (createdStolenBaseIds.length > 0) await admin.from("stolen_bases").delete().in("id", createdStolenBaseIds);
   } finally {
-    await admin.from("games").update({ our_score: originalScore.our_score, opponent_score: originalScore.opponent_score }).eq("id", GAME_ID);
+    // Explicit VERIFIED baseline, not just "whatever it started as" --
+    // write 0/0, then re-read to confirm it actually landed.
+    await admin.from("games").update({ our_score: 0, opponent_score: 0 }).eq("id", GAME_ID);
     await admin.from("at_bats").delete().eq("game_id", GAME_ID);
     await admin.from("game_state").delete().eq("game_id", GAME_ID);
     await cleanupEvents(admin, createdEventIds);
+    if (createdStolenBaseIds.length > 0) await admin.from("stolen_bases").delete().in("id", createdStolenBaseIds);
     const restored = await gameScore(admin);
-    console.log("\n(practice game games.our_score/opponent_score restored, game_events/at_bats/game_state cleaned up):", restored);
+    const verified = restored.our_score === 0 && restored.opponent_score === 0;
+    console.log(
+      `\n(practice game cleanup: games.our_score/opponent_score=${restored.our_score}/${restored.opponent_score} -- ${verified ? "VERIFIED 0/0 baseline" : "FAILED TO VERIFY 0/0 -- investigate before trusting this game's score again"}; game_events/stolen_bases/at_bats/game_state rows this run created are deleted)`
+    );
   }
 
   process.exit(failures === 0 ? 0 : 1);

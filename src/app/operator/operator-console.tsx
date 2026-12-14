@@ -1787,6 +1787,19 @@ export function OperatorConsole({
   // all, on screen OR in the database. Dispatched once, synchronously,
   // right at the call site -- not from adjustScore's own (fire-and-
   // forget, no success callback) completion -- so it can't double count.
+  //
+  // Double-count fix (fix/runner-advance-attribution): this function's
+  // own adjustScore call is exactly what double-counted every run it was
+  // used for, paired with logGameEvent's own runsScored-triggered score
+  // update at each call site (see those sites' own comments for the
+  // empirical reproduction). All three of its former call sites now
+  // dispatch a local-only SET_SCORE directly instead, so this function
+  // has no remaining callers in the app -- left in place deliberately,
+  // not removed, pending the owner's decision (see the branch report);
+  // the eslint-disable below is temporary and should come out together
+  // with this function, not stay if the function is ever actually used
+  // again.
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
   function bumpScoreAdHoc() {
     if (state.awaitingResult) return;
     dispatch({
@@ -1830,15 +1843,29 @@ export function OperatorConsole({
       //
       // Run-attribution batch: also logs a runner_scored event with the
       // scorer attributed, so this run (previously credited to the team
-      // score only) counts toward the player's own R too -- reuses
-      // bumpScoreAdHoc for the score bump itself (its own awaitingResult
-      // check is what keeps this from double-counting a run that's really
-      // part of an in-progress at-bat review, same reasoning as every
-      // other ad-hoc path below), so the score is bumped exactly once and
-      // the event is logged exactly once, never both or neither.
+      // score only) counts toward the player's own R too. The
+      // awaitingResult check is what keeps this from double-counting a
+      // run that's really part of an in-progress at-bat review, same
+      // reasoning as every other ad-hoc path below.
+      //
+      // Double-count fix (fix/runner-advance-attribution): this used to
+      // call bumpScoreAdHoc() (a local SET_SCORE dispatch *plus* its own
+      // adjustScore server call) in addition to logGameEvent's own
+      // runsScored-triggered games.our_score/opponent_score update below
+      // -- two separate server-side increments for one real run,
+      // confirmed empirically (adjustScore(+1) then
+      // logGameEvent({runsScored:1}) left our_score +2, not +1, against
+      // the practice game). Now only a local-only SET_SCORE dispatch (for
+      // instant UI feedback) and logGameEvent's own update (the one and
+      // only server-side mutation) -- exactly the pattern already used by
+      // advanceRunnerWithMethod's own ad-hoc branch.
       if (advanced.scored.length > 0 && !state.awaitingResult) {
         const scorer = advanced.scored[0];
-        bumpScoreAdHoc();
+        dispatch({
+          type: "SET_SCORE",
+          ourScore: state.mode === "hitting" ? state.ourScore + 1 : state.ourScore,
+          opponentScore: state.mode === "pitching" ? state.opponentScore + 1 : state.opponentScore,
+        });
         void withOfflineRetry(`event-${game.id}-${Date.now()}`, () =>
           logGameEvent(game.id, {
             eventType: "runner_scored",
@@ -1873,11 +1900,22 @@ export function OperatorConsole({
       // already covers the in-review case (RBI included), so this only
       // fires when there's no upcoming Confirm At-Bat to carry the run.
       // RBI isn't attributed here -- there's no "current batter" in an
-      // ad-hoc context to credit it to. bumpScoreAdHoc's own awaitingResult
-      // check is what keeps this from double-counting a run that's really
-      // part of an in-progress at-bat review -- called exactly once here,
-      // never from the mid-review branch below.
-      bumpScoreAdHoc();
+      // ad-hoc context to credit it to. The awaitingResult check above is
+      // what keeps this from double-counting a run that's really part of
+      // an in-progress at-bat review -- this branch and the mid-review
+      // branch below are mutually exclusive.
+      //
+      // Double-count fix (fix/runner-advance-attribution): this used to
+      // call bumpScoreAdHoc() in addition to logGameEvent's own
+      // runsScored-triggered score update just below -- see this file's
+      // matching comment on the "advance"/"stolen_base" branch above for
+      // the empirical reproduction. Local-only SET_SCORE here instead;
+      // logGameEvent's own update is the one server-side mutation.
+      dispatch({
+        type: "SET_SCORE",
+        ourScore: state.mode === "hitting" ? state.ourScore + 1 : state.ourScore,
+        opponentScore: state.mode === "pitching" ? state.opponentScore + 1 : state.opponentScore,
+      });
       // Run-attribution batch: this ad-hoc case has no at_bats row anywhere
       // that will ever carry this run, so it's the one place a missing
       // game_events type would mean losing attribution entirely --
@@ -2516,11 +2554,21 @@ export function OperatorConsole({
   // factored out of the old handleRunnerOutcomeDecision so both the
   // fly/bunt sacrifice path and the new ground/force-out path above can
   // share it. Same mechanism the diamond's own ad-hoc "Scored" action
-  // already uses once an at-bat is no longer open (bumpScoreAdHoc-style
-  // score update + a game_events row for the player's own run, plus the
-  // RBI written directly onto the batter's already-confirmed row).
+  // already uses once an at-bat is no longer open (a local-only score
+  // update + a game_events row for the player's own run, plus the RBI
+  // written directly onto the batter's already-confirmed row).
+  //
+  // Double-count fix (fix/runner-advance-attribution): this used to call
+  // bumpScoreAdHoc() in addition to logGameEvent's own runsScored-
+  // triggered score update just below -- same empirically-confirmed
+  // double-apply as applyRunnerAction's two ad-hoc branches (see their
+  // matching comments). Local-only SET_SCORE here instead.
   function creditAdHocRun(atBatId: string, runner: RunnerState, method: ScoreMethod) {
-    bumpScoreAdHoc();
+    dispatch({
+      type: "SET_SCORE",
+      ourScore: state.mode === "hitting" ? state.ourScore + 1 : state.ourScore,
+      opponentScore: state.mode === "pitching" ? state.opponentScore + 1 : state.opponentScore,
+    });
     const eventType = SCORE_METHOD_EVENT[method] ?? "runner_scored";
     void withOfflineRetry(`event-${game.id}-${Date.now()}-${runner.id ?? runner.name}`, () =>
       logGameEvent(game.id, {
