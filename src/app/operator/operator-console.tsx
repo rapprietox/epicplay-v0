@@ -1924,11 +1924,44 @@ export function OperatorConsole({
   // returns the computed AdvanceResult too, so callers can read
   // .scored.length for a game_events runsScored field without
   // recomputing advanceOneRunner a second time against stale state.
+  //
+  // Run-attribution fix (fix/runner-advance-attribution): when no at-bat
+  // is open (!state.awaitingResult -- the same signal applyRunnerAction's
+  // own ad-hoc "advance"/"stolen_base"/"scored" branches already check),
+  // there is no upcoming Confirm At-Bat to carry this run through
+  // CONFIRM_LOCAL's runsScored. Previously nothing credited it at all:
+  // the APPLY_RUNNER_ACTION dispatch above queues the run into
+  // state.scoredThisAtBat regardless, but the next batter's own
+  // SET_RESULT dispatch (finishPickResult) always REPLACES
+  // scoredThisAtBat with a freshly computed list scoped to that batter's
+  // own plate appearance -- so the queued entry is silently discarded
+  // before any CONFIRM_LOCAL ever reads it, and the run vanishes
+  // (confirmed by tracing operatorReducer directly against this exact
+  // sequence). bumpScoreAdHoc() is deliberately NOT reused here --
+  // logGameEvent (actions.ts) already bumps games.our_score/
+  // opponent_score itself whenever it's given a positive runsScored, so
+  // also calling adjustScore (which is all bumpScoreAdHoc does server-
+  // side) would double-apply the same run on the server. Reproduced
+  // directly against the practice game: adjustScore(+1) followed by
+  // logGameEvent({runsScored:1}) left our_score +2, not +1. The local
+  // SET_SCORE dispatch below is therefore the only score mutation on the
+  // client, and the caller's own logGameEvent call (below, at each of
+  // the four AdvanceReason branches) -- given runsScored/scorerPlayerId
+  // only when adHocScored is true -- is the only one on the server, so
+  // the run is counted exactly once on each side, never twice.
   function advanceRunnerWithMethod(base: Base, method: ScoreMethod) {
     dispatch({ type: "APPLY_RUNNER_ACTION", base, action: "advance", scoreMethod: method });
     const advanced = advanceOneRunner(state.runners, base);
     syncRunners(advanced.runners);
-    return advanced;
+    const adHocScored = advanced.scored.length > 0 && !state.awaitingResult;
+    if (adHocScored) {
+      dispatch({
+        type: "SET_SCORE",
+        ourScore: state.mode === "hitting" ? state.ourScore + advanced.scored.length : state.ourScore,
+        opponentScore: state.mode === "pitching" ? state.opponentScore + advanced.scored.length : state.opponentScore,
+      });
+    }
+    return { ...advanced, adHocScored };
   }
 
   // Consolidated runner-advance flow: tapping "Advance" on a runner opens
@@ -1981,22 +2014,17 @@ export function OperatorConsole({
         );
         const advanced = advanceRunnerWithMethod(base, reason);
         const eventFielder = reason === "wild_pitch" ? resolve("P") : resolve("C");
-        // Run-attribution batch, corrected during the Nov 7 merge:
-        // advanceRunnerWithMethod dispatches APPLY_RUNNER_ACTION("advance"),
-        // which (per the reducer) always appends any scored runner to
-        // state.scoredThisAtBat regardless of whether an at-bat is
-        // currently open -- that entry is always picked up by a future
-        // CONFIRM_LOCAL (the currently-open at-bat in the normal case; the
-        // next batter's, in the rarer postStrikeoutWildPitch case below),
-        // which is what actually credits the run to both games.our_score
-        // and the crediting batter's own at_bats.runs_scored. Unlike the
-        // ad-hoc applyRunnerAction("scored")/stolen-base paths above (which
-        // call bumpScoreAdHoc immediately and so need their own
-        // attributed event to credit the real scorer), nothing here ever
-        // bumps the score directly -- so logging scorerPlayerId/runsScored
-        // on this event too would double-count the same run under two
-        // different players once that future at-bat confirms. No scorer
-        // attribution for this reason, same as before run-attribution.
+        // Run-attribution fix (fix/runner-advance-attribution): when an
+        // at-bat IS open, unchanged from before -- advanceRunnerWithMethod
+        // queues the run into state.scoredThisAtBat for the currently-open
+        // at-bat's own CONFIRM_LOCAL to credit, so no runsScored/
+        // scorerPlayerId here (logging it twice would double-count the
+        // same run under two different players). When no at-bat is open
+        // (adHocScored), advanceRunnerWithMethod already bumped the score
+        // locally and deliberately did NOT call adjustScore server-side --
+        // this logGameEvent call is what both attributes the run to the
+        // real scorer AND performs that one server-side score bump.
+        const scorer = advanced.adHocScored ? advanced.scored[0] : null;
         void withOfflineRetry(`event-${game.id}-${Date.now()}`, () =>
           logGameEvent(game.id, {
             eventType: reason,
@@ -2005,6 +2033,8 @@ export function OperatorConsole({
             mode: state.mode,
             playerId: eventFielder?.playerId ?? null,
             opponentPlayerId: eventFielder?.opponentPlayerId ?? null,
+            runsScored: advanced.adHocScored ? advanced.scored.length : undefined,
+            scorerPlayerId: scorer?.type === "player" ? scorer.id : null,
           })
         );
         // The walk's own force-cascade applies on top of this runner's own
@@ -2014,10 +2044,15 @@ export function OperatorConsole({
       }
 
       setPostStrikeoutWildPitch(false);
-      advanceRunnerWithMethod(base, reason);
+      // This is the one case advanceRunnerWithMethod's own comment calls
+      // out explicitly: the batter who just struck out has already been
+      // confirmed, and the next batter hasn't stepped in, so there is
+      // never an open at-bat here -- adHocScored is always true whenever
+      // this wild pitch/passed ball actually scores the runner. Before
+      // this fix, that run was silently lost (see advanceRunnerWithMethod).
+      const advancedPostK = advanceRunnerWithMethod(base, reason);
       const eventFielder = reason === "wild_pitch" ? resolve("P") : resolve("C");
-      // See the matching comment above -- same reasoning, same no-scorer-
-      // attribution fix.
+      const scorerPostK = advancedPostK.adHocScored ? advancedPostK.scored[0] : null;
       void withOfflineRetry(`event-${game.id}-${Date.now()}`, () =>
         logGameEvent(game.id, {
           eventType: reason,
@@ -2026,6 +2061,8 @@ export function OperatorConsole({
           mode: state.mode,
           playerId: eventFielder?.playerId ?? null,
           opponentPlayerId: eventFielder?.opponentPlayerId ?? null,
+          runsScored: advancedPostK.adHocScored ? advancedPostK.scored.length : undefined,
+          scorerPlayerId: scorerPostK?.type === "player" ? scorerPostK.id : null,
         })
       );
       return;
@@ -2033,11 +2070,14 @@ export function OperatorConsole({
 
     if (reason === "balk") {
       // Not a ball -- the count is untouched, only the runner moves.
-      advanceRunnerWithMethod(base, "balk");
+      const advanced = advanceRunnerWithMethod(base, "balk");
       setSummaryFlash("Balk — runner advances");
       const fielderP = resolve("P");
-      // See the wild-pitch/passed-ball comment above -- balk never bumps
-      // the score directly either, so no scorer attribution here.
+      // See the wild-pitch/passed-ball comment above -- unchanged when an
+      // at-bat is open (no scorer attribution here either, same reason);
+      // when adHocScored is true, this is the one place that attributes
+      // the run and performs its one server-side score bump.
+      const scorer = advanced.adHocScored ? advanced.scored[0] : null;
       void withOfflineRetry(`event-${game.id}-${Date.now()}`, () =>
         logGameEvent(game.id, {
           eventType: "balk",
@@ -2046,6 +2086,8 @@ export function OperatorConsole({
           mode: state.mode,
           playerId: fielderP?.playerId ?? null,
           opponentPlayerId: fielderP?.opponentPlayerId ?? null,
+          runsScored: advanced.adHocScored ? advanced.scored.length : undefined,
+          scorerPlayerId: scorer?.type === "player" ? scorer.id : null,
         })
       );
       return;
@@ -2057,8 +2099,9 @@ export function OperatorConsole({
       // AdvanceReasonMenu routes here only after FieldingPositionPicker
       // has already resolved one.
       if (!fielder) return;
-      advanceRunnerWithMethod(base, "error");
+      const advanced = advanceRunnerWithMethod(base, "error");
       // See the wild-pitch/passed-ball comment above -- same reasoning.
+      const scorer = advanced.adHocScored ? advanced.scored[0] : null;
       void withOfflineRetry(`event-${game.id}-${Date.now()}`, () =>
         logGameEvent(game.id, {
           eventType: "error",
@@ -2067,6 +2110,8 @@ export function OperatorConsole({
           mode: state.mode,
           playerId: fielder.playerId,
           opponentPlayerId: fielder.opponentPlayerId,
+          runsScored: advanced.adHocScored ? advanced.scored.length : undefined,
+          scorerPlayerId: scorer?.type === "player" ? scorer.id : null,
         })
       );
       return;
