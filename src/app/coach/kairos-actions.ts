@@ -54,10 +54,32 @@ export interface PendingScheduleGame {
   home_away: "home" | "away";
 }
 
+export interface PendingGameCreate {
+  opponent_name: string;
+  date: string;
+  time: string;
+  home_away: "home" | "away";
+  game_type: "friendly" | "season" | "playoff" | "tournament" | "championship";
+}
+
+export interface PendingGameModeSwitch {
+  game_id: string;
+  opponent_name: string | null;
+  current_mode: string | null;
+  new_mode: "full" | "quick";
+}
+
 export interface KairosResponse {
   text: string;
   pendingRosterImport?: PendingRosterPlayer[];
   pendingScheduleImport?: { seasonName: string; seasonYear: number; games: PendingScheduleGame[] };
+  // Hardening batch: create_single_game and switch_game_mode now go
+  // through the same propose-then-confirm pattern as the two above --
+  // the tool call itself never writes, it hands back what it WOULD do
+  // for a human to approve via confirmKairosGameCreate/
+  // confirmKairosGameModeSwitch.
+  pendingGameCreate?: PendingGameCreate;
+  pendingGameModeSwitch?: PendingGameModeSwitch;
   // KAIROS zone-query batch: surfaced so a token-cost test harness can
   // report real numbers (see askKairos's own comment) -- the production
   // chat UI (kairos-chat.tsx) never reads this field, it just stays unused
@@ -68,6 +90,10 @@ export interface KairosResponse {
   // cacheCreationInputTokens on the call that first writes the cache
   // entry, and a real cacheReadInputTokens on any call that hits it.
   usage?: { inputTokens: number; outputTokens: number; totalTokens: number; cacheCreationInputTokens: number; cacheReadInputTokens: number };
+  // Hardening batch: same spirit as `usage` above -- surfaced for a test
+  // harness (scripts/kairos-eval.ts), never read by the production chat
+  // UI. Empty when the model answered without calling any tool.
+  toolsCalled?: string[];
 }
 
 // KAIROS zone-query batch: lets askKairos be called from outside a real
@@ -80,6 +106,19 @@ export interface KairosResponse {
 export interface KairosTestOverride {
   supabase: SupabaseClient;
   teamId: string;
+}
+
+// Hardening batch: found by the eval script, not assumed -- every
+// propose/confirm branch below builds its own confirmation sentence in
+// plain hardcoded English, bypassing the model (and therefore the
+// system prompt's new "answer in the user's language" instruction)
+// entirely. A Spanish-language write request got an English "Should I
+// add this?" back. This is the fix: a small heuristic on the user's OWN
+// message (not the model's answer) picks which hardcoded template to
+// use. Good enough for the two languages this app's own data already
+// uses (English, Spanish); not a general i18n system.
+function detectUserLanguage(message: string): "es" | "en" {
+  return /[áéíóúñ¿¡]|\b(el|la|los|las|que|está|cuál|más|crea|sugiere|débil|récord|dificultades)\b/i.test(message) ? "es" : "en";
 }
 
 function extractText(message: Anthropic.Message): string {
@@ -278,22 +317,27 @@ that way yet), say so honestly instead of making something up.
 When asked to import a pasted roster or schedule, always confirm with the
 user before executing -- show them what you found and ask "Should I add
 these?" The propose_* tools handle this; you never write those directly.
-create_single_game is different: once you've naturally gathered opponent,
-date, time, and home/away through conversation, call it directly -- the
-back-and-forth of asking for each detail already is the confirmation, so
-there's no separate "should I add this?" step for a single game the way
-there is for a bulk import. Map the game type from what the user says
-("friendly"/"scrimmage"/"exhibition" -> friendly, "season"/"regular" ->
-season, "playoff" -> playoff, "tournament" -> tournament, "championship" ->
-championship); if it's genuinely unclear, ask which type rather than
-guessing. A single game never needs a season -- create it without one.
+create_single_game works the same way now: once you've naturally gathered
+opponent, date, time, and home/away through conversation, call it -- it
+will NOT write anything by itself, it hands back what it would create for
+the coach to confirm or reject, exactly like a roster/schedule import.
+Map the game type from what the user says ("friendly"/"scrimmage"/
+"exhibition" -> friendly, "season"/"regular" -> season, "playoff" ->
+playoff, "tournament" -> tournament, "championship" -> championship); if
+it's genuinely unclear, ask which type rather than guessing. A single
+game never needs a season -- create it without one.
 
 If the user asks to switch a game's logging mode (full <-> quick), call
-switch_game_mode directly -- it's a small, reversible field change, not a
-bulk import, so it doesn't need a propose/confirm step either. Use the
-active game's id from your own context above unless the user names a
-different game. After it succeeds, tell the user the operator screen
-needs a refresh to pick up the change (it doesn't update live).
+switch_game_mode -- like create_single_game, it no longer writes by
+itself; it returns what it would switch for the coach to confirm first.
+Use the active game's id from your own context above unless the user
+names a different game. Once confirmed, the operator screen still needs
+a manual refresh to pick up the change (it doesn't update live) -- say so
+in your proposal.
+
+Answer in the language the user writes in. If they write in Spanish,
+answer in Spanish. Never invent data; if a tool returns nothing for what
+was asked, say so plainly instead of filling the gap with a guess.
 
 For ANY question about where a player (or the team) is strong or weak by
 pitch location -- "where does X struggle", "what zone should X expect",
@@ -937,12 +981,17 @@ interface CreateSingleGameInput {
   game_type: "friendly" | "season" | "playoff" | "tournament" | "championship";
 }
 
-// KAIROS fixes batch, Fix 3. Writes directly (no propose/confirm step --
-// see the system prompt's note on why a single ad-hoc game doesn't need
-// one) and always with season_id: null -- this tool's whole purpose is a
-// game outside the normal season-import flow, so it's never conditionally
-// attached to whatever season happens to be active.
-async function executeCreateSingleGame(supabase: SupabaseClient, teamId: string, input: CreateSingleGameInput) {
+// Hardening batch: this used to write directly the moment the model
+// called the tool (the system prompt's own conversation-as-confirmation
+// reasoning). Per the user's explicit instruction, create_single_game
+// now goes through the same propose-then-confirm pattern as
+// propose_roster_import -- the tool call itself (handled as a special
+// case in askKairos, same spot propose_roster_import/
+// propose_schedule_import are handled, never reaching this function) only
+// returns a PendingGameCreate for the client to show the coach. This
+// function is the real write, called ONLY from confirmKairosGameCreate
+// below, after a human taps confirm.
+async function writeSingleGame(supabase: SupabaseClient, teamId: string, input: CreateSingleGameInput) {
   const name = input.opponent_name.trim();
   const { data: existing } = await supabase.from("opponents").select("id").eq("team_id", teamId).eq("name", name).maybeSingle();
   let opponentId = existing?.id ?? null;
@@ -985,11 +1034,14 @@ interface SwitchGameModeInput {
   new_mode: "full" | "quick";
 }
 
-// KAIROS fixes batch, Fix 2 (second batch). Team-scoped (.eq("team_id",
-// teamId) on the update, not just trusting the game_id Claude was given)
-// so a stale/hallucinated id from a different team can't silently write
-// through -- same scoping every other write in this file already applies.
-async function executeSwitchGameMode(supabase: SupabaseClient, teamId: string, input: SwitchGameModeInput) {
+// Hardening batch: same propose-then-confirm change as writeSingleGame
+// above -- this is now the real write, called only from
+// confirmKairosGameModeSwitch after a human confirms. Still team-scoped
+// (.eq("team_id", teamId) on the update, not just trusting the game_id
+// Claude was given) so a stale/hallucinated id from a different team
+// can't silently write through -- same scoping every other write in this
+// file already applies.
+async function writeGameModeSwitch(supabase: SupabaseClient, teamId: string, input: SwitchGameModeInput) {
   const { data: game, error } = await supabase
     .from("games")
     .update({ logging_mode: input.new_mode as LoggingMode })
@@ -1002,7 +1054,27 @@ async function executeSwitchGameMode(supabase: SupabaseClient, teamId: string, i
   return { switched: true, gameId: game.id, opponentName: game.opponent_name, newMode: input.new_mode };
 }
 
+// Hardening batch: askKairos itself had no top-level error handling --
+// unlike askPlayerKairos (src/app/player/clubhouse/kairos-actions.ts),
+// which already wraps its whole body. A failed query inside any tool
+// executor, a malformed tool_use input, or an Anthropic API error would
+// previously propagate as an unhandled Server Action exception instead
+// of a message the coach could do anything with. Every bit of real
+// logic (both model calls, every tool execution, the propose/confirm
+// branches) still lives in runAskKairos below, completely unchanged --
+// this wrapper is the only new thing, so any error anywhere in that
+// whole flow is caught here, logged with the real error server-side
+// (never shown to the coach), and turned into one friendly message.
 export async function askKairos(history: KairosMessage[], message: string, testOverride?: KairosTestOverride): Promise<KairosResponse> {
+  try {
+    return await runAskKairos(history, message, testOverride);
+  } catch (err) {
+    console.error("[askKairos] unexpected error", err);
+    return { text: "I couldn't read that data, try again.", toolsCalled: [] };
+  }
+}
+
+async function runAskKairos(history: KairosMessage[], message: string, testOverride?: KairosTestOverride): Promise<KairosResponse> {
   const { supabase, teamId } = testOverride ?? (await requireCoachTeam());
   const system = await buildSystemPrompt(supabase, teamId);
   // Data-reliability batch: cache_control on the system prompt -- a
@@ -1042,6 +1114,7 @@ export async function askKairos(history: KairosMessage[], message: string, testO
     return {
       text: extractText(first) || "I couldn't come up with a response to that -- try rephrasing?",
       usage: { inputTokens: firstUsage.input, outputTokens: firstUsage.output, totalTokens: firstUsage.input + firstUsage.output, cacheCreationInputTokens: firstUsage.cacheCreation, cacheReadInputTokens: firstUsage.cacheRead },
+      toolsCalled: [],
     };
   }
 
@@ -1075,23 +1148,73 @@ export async function askKairos(history: KairosMessage[], message: string, testO
     }));
     const dupes = rosterPlayers.filter((p) => p.alreadyExists);
     const { data: team } = await supabase.from("teams").select("name").eq("id", teamId).single();
-    const text = `I found ${rosterPlayers.length} player${rosterPlayers.length === 1 ? "" : "s"}. ${
-      dupes.length > 0 ? `${dupes.map((d) => d.name).join(", ")} ${dupes.length === 1 ? "is" : "are"} already in your roster -- flagged below. ` : ""
-    }Should I add ${dupes.length > 0 ? "the new ones" : "these"} to your ${team?.name ?? "team's"} roster?`;
+    const text =
+      detectUserLanguage(message) === "es"
+        ? `Encontré ${rosterPlayers.length} jugador${rosterPlayers.length === 1 ? "" : "es"}. ${
+            dupes.length > 0 ? `${dupes.map((d) => d.name).join(", ")} ya ${dupes.length === 1 ? "está" : "están"} en tu roster -- marcado abajo. ` : ""
+          }¿Agrego ${dupes.length > 0 ? "los nuevos" : "estos"} al roster de ${team?.name ?? "tu equipo"}?`
+        : `I found ${rosterPlayers.length} player${rosterPlayers.length === 1 ? "" : "s"}. ${
+            dupes.length > 0 ? `${dupes.map((d) => d.name).join(", ")} ${dupes.length === 1 ? "is" : "are"} already in your roster -- flagged below. ` : ""
+          }Should I add ${dupes.length > 0 ? "the new ones" : "these"} to your ${team?.name ?? "team's"} roster?`;
     return {
       text,
       pendingRosterImport: rosterPlayers,
       usage: { inputTokens: firstUsage.input, outputTokens: firstUsage.output, totalTokens: firstUsage.input + firstUsage.output, cacheCreationInputTokens: firstUsage.cacheCreation, cacheReadInputTokens: firstUsage.cacheRead },
+      toolsCalled: ["propose_roster_import"],
     };
   }
 
   if (firstToolUse.name === "propose_schedule_import") {
     const parsed = firstToolUse.input as { season_name: string; season_year: number; games: PendingScheduleGame[] };
-    const text = `I found ${parsed.games.length} game${parsed.games.length === 1 ? "" : "s"} in your schedule. Review them below -- should I add these to ${parsed.season_name}?`;
+    const text =
+      detectUserLanguage(message) === "es"
+        ? `Encontré ${parsed.games.length} juego${parsed.games.length === 1 ? "" : "s"} en tu calendario. Revísalos abajo -- ¿los agrego a ${parsed.season_name}?`
+        : `I found ${parsed.games.length} game${parsed.games.length === 1 ? "" : "s"} in your schedule. Review them below -- should I add these to ${parsed.season_name}?`;
     return {
       text,
       pendingScheduleImport: { seasonName: parsed.season_name, seasonYear: parsed.season_year, games: parsed.games },
       usage: { inputTokens: firstUsage.input, outputTokens: firstUsage.output, totalTokens: firstUsage.input + firstUsage.output, cacheCreationInputTokens: firstUsage.cacheCreation, cacheReadInputTokens: firstUsage.cacheRead },
+      toolsCalled: ["propose_schedule_import"],
+    };
+  }
+
+  // Hardening batch: create_single_game and switch_game_mode now stop
+  // here too, same as the two propose_* tools above -- neither one
+  // reaches executeOneTool/writeSingleGame/writeGameModeSwitch anymore
+  // until a human calls the matching confirmKairos* action below.
+  if (firstToolUse.name === "create_single_game") {
+    const parsed = firstToolUse.input as CreateSingleGameInput;
+    const isEs = detectUserLanguage(message) === "es";
+    const whenText = isEs
+      ? parsed.time && parsed.time !== "TBD" ? `${parsed.date} a las ${parsed.time}` : `${parsed.date} (hora por confirmar)`
+      : parsed.time && parsed.time !== "TBD" ? `${parsed.date} at ${parsed.time}` : `${parsed.date} (time TBD)`;
+    const text = isEs
+      ? `Voy a crear un juego ${parsed.game_type} vs. ${parsed.opponent_name} el ${whenText}, de ${parsed.home_away === "home" ? "local" : "visitante"}. ¿Lo agrego a tu calendario?`
+      : `I'll create a ${parsed.game_type} game vs. ${parsed.opponent_name} on ${whenText}, ${parsed.home_away}. Should I add this to your schedule?`;
+    return {
+      text,
+      pendingGameCreate: parsed,
+      usage: { inputTokens: firstUsage.input, outputTokens: firstUsage.output, totalTokens: firstUsage.input + firstUsage.output, cacheCreationInputTokens: firstUsage.cacheCreation, cacheReadInputTokens: firstUsage.cacheRead },
+      toolsCalled: ["create_single_game"],
+    };
+  }
+
+  if (firstToolUse.name === "switch_game_mode") {
+    const parsed = firstToolUse.input as SwitchGameModeInput;
+    const { data: game } = await supabase.from("games").select("opponent_name, logging_mode").eq("id", parsed.game_id).eq("team_id", teamId).maybeSingle();
+    const isEs = detectUserLanguage(message) === "es";
+    const text = game
+      ? isEs
+        ? `¿Cambio el juego vs. ${game.opponent_name} de modo ${game.logging_mode} a ${parsed.new_mode}? La pantalla del operador necesitará actualizarse después para verlo. ¿Hago el cambio?`
+        : `Switch the game vs. ${game.opponent_name} from ${game.logging_mode} to ${parsed.new_mode} logging mode? The operator screen will need a refresh afterward to pick it up. Should I make the switch?`
+      : isEs
+        ? "No encontré ese juego para este equipo, así que no hay nada que cambiar."
+        : "I couldn't find that game for this team, so there's nothing to switch.";
+    return {
+      text,
+      pendingGameModeSwitch: game ? { game_id: parsed.game_id, opponent_name: game.opponent_name, current_mode: game.logging_mode, new_mode: parsed.new_mode } : undefined,
+      usage: { inputTokens: firstUsage.input, outputTokens: firstUsage.output, totalTokens: firstUsage.input + firstUsage.output, cacheCreationInputTokens: firstUsage.cacheCreation, cacheReadInputTokens: firstUsage.cacheRead },
+      toolsCalled: ["switch_game_mode"],
     };
   }
 
@@ -1106,10 +1229,6 @@ export async function askKairos(history: KairosMessage[], message: string, testO
       return executeGetTeamZoneSummary(supabase, teamId);
     } else if (toolUse.name === "suggest_lineup") {
       return executeSuggestLineup(supabase, teamId, toolUse.input as { pitcher_hand_filter?: "left" | "right" });
-    } else if (toolUse.name === "create_single_game") {
-      return executeCreateSingleGame(supabase, teamId, toolUse.input as CreateSingleGameInput);
-    } else if (toolUse.name === "switch_game_mode") {
-      return executeSwitchGameMode(supabase, teamId, toolUse.input as SwitchGameModeInput);
     }
     return { error: "Unknown tool" };
   }
@@ -1147,7 +1266,28 @@ export async function askKairos(history: KairosMessage[], message: string, testO
       cacheCreationInputTokens: totalCacheCreation,
       cacheReadInputTokens: totalCacheRead,
     },
+    toolsCalled: toolUses.map((t) => t.name),
   };
+}
+
+// Hardening batch: the real writes for create_single_game and
+// switch_game_mode, now only ever reachable from here -- after a human
+// has seen the pendingGameCreate/pendingGameModeSwitch the tool call
+// produced and explicitly confirmed it. Fresh requireCoachTeam() auth,
+// same as confirmKairosRosterImport/confirmKairosScheduleImport below,
+// not the teamId the original tool call happened to run under.
+export async function confirmKairosGameCreate(input: PendingGameCreate) {
+  const { supabase, teamId } = await requireCoachTeam();
+  const result = await writeSingleGame(supabase, teamId, input);
+  if ("error" in result) throw new Error(result.error);
+  return result;
+}
+
+export async function confirmKairosGameModeSwitch(input: { game_id: string; new_mode: "full" | "quick" }) {
+  const { supabase, teamId } = await requireCoachTeam();
+  const result = await writeGameModeSwitch(supabase, teamId, input);
+  if ("error" in result) throw new Error(result.error);
+  return result;
 }
 
 export async function confirmKairosRosterImport(players: { name: string; jersey_number: string | null; position: string | null }[]) {

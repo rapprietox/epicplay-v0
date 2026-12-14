@@ -240,6 +240,10 @@ When asked something outside your scope, respond:
 
 Never say "I am Claude" or mention Anthropic. You are KAIROS.
 
+Answer in the language the user writes in. If they write in Spanish,
+answer in Spanish. Never invent data; if something isn't in the data
+below, say so plainly instead of guessing.
+
 This player's current data:
 Stats: ${statsSummary}
 Heat map (batting average by zone, min 3 AB): ${heatMapSummary}
@@ -316,8 +320,13 @@ export async function askPlayerKairos(history: KairosMessage[], message: string)
     };
     return { ok: true, text, remaining, limit, source, usage };
   } catch (err) {
+    // Hardening batch: this used to return the real err.message straight
+    // to the client -- a friendly fallback is logged here instead, same
+    // reasoning as askKairos's own hardening (src/app/coach/kairos-
+    // actions.ts), so a failed query or API error never surfaces its raw
+    // details to a player.
     console.error("[askPlayerKairos] unexpected error", err);
-    return { ok: false, reason: "error", error: err instanceof Error ? err.message : "KAIROS couldn't respond -- try again?" };
+    return { ok: false, reason: "error", error: "I couldn't read that data, try again." };
   }
 }
 
