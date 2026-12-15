@@ -129,13 +129,16 @@ export default async function ClubhousePage({ searchParams }: { searchParams: { 
     pitchesLoadError = true;
   }
 
-  const { data: fieldCalibrationRow } = await supabase
-    .from("field_calibration")
-    .select("calibration_points")
-    .eq("team_id", profile.team_id)
-    .eq("field_type", "2d")
-    .maybeSingle();
+  // Spray-chart 3D alignment fix: see the same-named comment in
+  // coach/players/[id]/page.tsx -- fetched here too since this page has
+  // its own independent field_calibration query for the player's own
+  // Clubhouse spray chart.
+  const [{ data: fieldCalibrationRow }, { data: fieldCalibration3dRow }] = await Promise.all([
+    supabase.from("field_calibration").select("calibration_points").eq("team_id", profile.team_id).eq("field_type", "2d").maybeSingle(),
+    supabase.from("field_calibration").select("calibration_points").eq("team_id", profile.team_id).eq("field_type", "3d").maybeSingle(),
+  ]);
   const fieldCalibration = (fieldCalibrationRow?.calibration_points as FieldCalibrationPoints | undefined) ?? null;
+  const fieldCalibration3d = (fieldCalibration3dRow?.calibration_points as FieldCalibrationPoints | undefined) ?? null;
 
   const seasonLine = computeBattingLines(confirmedAtBats, stolenBases ?? []).get(player.id);
   // Feature 3 (EPS): Clubhouse Pro only, per the request's own scoping.
@@ -187,6 +190,7 @@ export default async function ClubhousePage({ searchParams }: { searchParams: { 
         gameDate: g?.game_date ?? "",
         opponentName: g?.opponent_name ?? "Unknown",
         hitType: ab.hit_type,
+        sacrificeType: ab.sacrifice_type,
         gameType: (g?.game_type ?? "friendly") as GameType,
         gameId: ab.game_id,
       };
@@ -338,6 +342,8 @@ export default async function ClubhousePage({ searchParams }: { searchParams: { 
           sprayDots={sprayDots}
           playerGames={playerGames.map((g) => ({ id: g.id, gameDate: g.game_date, opponentName: g.opponent_name }))}
           fieldCalibration={fieldCalibration}
+          fieldCalibration3d={fieldCalibration3d}
+          playerName={player.name}
           hitterCountAtBats={hitterCountAtBats}
           hitterPitchTypeAtBats={hitterPitchTypeAtBats}
           pressureSplits={pressureSplits}

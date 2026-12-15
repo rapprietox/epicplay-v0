@@ -55,6 +55,8 @@ export function ProSection({
   sprayDots,
   playerGames,
   fieldCalibration,
+  fieldCalibration3d = null,
+  playerName,
   hitterCountAtBats,
   hitterPitchTypeAtBats,
   pressureSplits,
@@ -84,6 +86,9 @@ export function ProSection({
   sprayDots: (SprayDot & { gameType: GameType; gameId: string })[];
   playerGames: { id: string; gameDate: string; opponentName: string }[];
   fieldCalibration: FieldCalibrationPoints | null;
+  // Spray-chart 3D alignment fix: see player-spray-chart.tsx's own comment.
+  fieldCalibration3d?: FieldCalibrationPoints | null;
+  playerName?: string;
   hitterCountAtBats: { result: AtBatResult; finalCount: CountState | null; sacrificeType: SacrificeType | null }[];
   hitterPitchTypeAtBats: { result: AtBatResult; pitchType: PitchType | null; sacrificeType: SacrificeType | null }[];
   pressureSplits: PressureSplits;
@@ -168,7 +173,7 @@ export function ProSection({
         </>
       )}
 
-      <PlayerSprayChart dots={sprayDots} fieldCalibration={fieldCalibration} />
+      <PlayerSprayChart dots={sprayDots} fieldCalibration={fieldCalibration} fieldCalibration3d={fieldCalibration3d} playerName={playerName} />
 
       <section className="glossy rounded-lg border border-border bg-surface p-5">
         <h2 className="font-heading text-lg font-semibold uppercase tracking-wide text-white">Splits &amp; Extras</h2>

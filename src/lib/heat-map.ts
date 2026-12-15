@@ -1,4 +1,4 @@
-import type { AtBatResult, HitType, PitchOutcome, PitchType } from "@/lib/supabase/types";
+import type { AtBatResult, HitType, PitchOutcome, PitchType, SacrificeType } from "@/lib/supabase/types";
 
 // ground_rule_double counts as a double everywhere a regular double does
 // (Fix 9, baseball-logic-fixes batch, minor tier).
@@ -71,6 +71,11 @@ export interface SprayDot {
   gameDate: string;
   opponentName: string;
   hitType: string | null;
+  // 3D trajectory-coloring batch (player-spray-chart.tsx): optional so
+  // every existing caller that doesn't pass it keeps compiling -- a
+  // missing sacrificeType is treated as "not a sacrifice," same as a
+  // real at_bats row whose sacrifice_type column is null.
+  sacrificeType?: SacrificeType | null;
 }
 
 export function resultCategory(result: AtBatResult): SprayDot["category"] {

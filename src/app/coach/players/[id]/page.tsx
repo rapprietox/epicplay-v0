@@ -33,13 +33,18 @@ export default async function PlayerBreakdownPage({ params }: { params: { id: st
   // null (never calibrated) is a real, expected state the spray chart
   // gates on with its own banner rather than guessing a home-plate
   // position.
-  const { data: fieldCalibrationRow } = await supabase
-    .from("field_calibration")
-    .select("calibration_points")
-    .eq("team_id", profile.team_id)
-    .eq("field_type", "2d")
-    .maybeSingle();
+  // Spray-chart 3D alignment fix: field_type='3d' is fetched alongside
+  // the existing '2d' row now -- the 3D trajectory view needs BOTH (a
+  // homography between the two) to remap a dot from the space it was
+  // recorded in (field-2d.png) into field-3d.png's own space. Still null
+  // (a real, expected state) for any team that calibrated tab 1 but
+  // never visited tab 2 of the calibration tool.
+  const [{ data: fieldCalibrationRow }, { data: fieldCalibration3dRow }] = await Promise.all([
+    supabase.from("field_calibration").select("calibration_points").eq("team_id", profile.team_id).eq("field_type", "2d").maybeSingle(),
+    supabase.from("field_calibration").select("calibration_points").eq("team_id", profile.team_id).eq("field_type", "3d").maybeSingle(),
+  ]);
   const fieldCalibration = (fieldCalibrationRow?.calibration_points as FieldCalibrationPoints | undefined) ?? null;
+  const fieldCalibration3d = (fieldCalibration3dRow?.calibration_points as FieldCalibrationPoints | undefined) ?? null;
 
   const { data: games } = await supabase.from("games").select("*").eq("team_id", profile.team_id);
   const gameIds = (games ?? []).map((g) => g.id);
@@ -141,6 +146,7 @@ export default async function PlayerBreakdownPage({ params }: { params: { id: st
           pitches={pitches}
           pitchesLoadError={pitchesLoadError}
           fieldCalibration={fieldCalibration}
+          fieldCalibration3d={fieldCalibration3d}
           insights={insights}
           pitcherInsights={pitcherInsights}
           caughtStealingEvents={caughtStealingEvents ?? []}

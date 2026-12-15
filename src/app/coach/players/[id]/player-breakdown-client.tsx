@@ -53,6 +53,7 @@ export function PlayerBreakdownClient({
   pitches,
   pitchesLoadError = false,
   fieldCalibration,
+  fieldCalibration3d = null,
   insights,
   pitcherInsights,
   caughtStealingEvents,
@@ -70,6 +71,12 @@ export function PlayerBreakdownClient({
   // Full Mode data.
   pitchesLoadError?: boolean;
   fieldCalibration: FieldCalibrationPoints | null;
+  // Spray-chart 3D alignment fix: the team's field_type='3d' calibration
+  // row, needed to remap a dot's 2D-recorded coordinate into field-3d.png's
+  // own space (see player-spray-chart.tsx's useFieldTransform). Optional/
+  // defaulted so this keeps compiling even before page.tsx is updated to
+  // fetch it.
+  fieldCalibration3d?: FieldCalibrationPoints | null;
   insights: string[];
   pitcherInsights: string[];
   // EPS batch: this player's own caught-stealing events (SB_success_rate).
@@ -204,6 +211,7 @@ export function PlayerBreakdownClient({
           gameDate: gameDateById.get(ab.game_id) ?? "",
           opponentName: opponentNameById.get(ab.game_id) ?? "Unknown",
           hitType: ab.hit_type,
+          sacrificeType: ab.sacrifice_type,
           gameType: gameTypeById.get(ab.game_id) ?? "friendly",
         })),
     [filteredBattingAtBats, gameDateById, opponentNameById, gameTypeById]
@@ -392,7 +400,7 @@ export function PlayerBreakdownClient({
         </>
       )}
 
-      <PlayerSprayChart dots={sprayDots} fieldCalibration={fieldCalibration} />
+      <PlayerSprayChart dots={sprayDots} fieldCalibration={fieldCalibration} fieldCalibration3d={fieldCalibration3d} playerName={player.name} />
 
       {!pitchesLoadError && pitchingZoneAtBats.length > 0 && <PitcherHeatmap atBats={pitcherAtBatsByType} pitches={pitcherPitches} />}
 
