@@ -393,7 +393,12 @@ export function PlayerSprayChart({
           </div>
 
           <div className="mt-4 flex flex-col items-center gap-3 sm:flex-row sm:items-start">
-            <div className="relative w-full max-w-[320px]">
+            {/* 3D gets a wider cap on larger screens -- the shared 320px cap
+                read as "small" on desktop once the box is the full 16:9
+                image instead of a tiny square. 2D's own cap is untouched at
+                every breakpoint, per spec ("keep the existing 2D spray chart
+                working and unchanged"). */}
+            <div className={`relative w-full ${view === "3d" ? "max-w-[320px] sm:max-w-[480px] lg:max-w-[640px]" : "max-w-[320px]"}`}>
               <div
                 ref={containerRef}
                 className={`relative w-full overflow-hidden rounded-md border border-border bg-background ${view === "2d" ? "aspect-square" : ""}`}
